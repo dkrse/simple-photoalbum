@@ -1,36 +1,42 @@
 services:
-  db:
-    image: postgres:16-alpine
-    restart: unless-stopped
-    environment:
-      POSTGRES_USER: postgres
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
-      POSTGRES_DB: photos
-    volumes:
-      - pgdata:/var/lib/postgresql/data
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U postgres -d photos"]
-      interval: 5s
-      retries: 10
-
   app:
     build: .
     restart: unless-stopped
-    depends_on:
-      db:
-        condition: service_healthy
+    # uses the existing PostgreSQL server (container "postgres_db", database "photos")
+    networks: [default, shared-db]
     environment:
-      DATABASE_URL: postgres://postgres:${POSTGRES_PASSWORD}@db:5432/photos
+      DATABASE_URL: postgres://postgres:${POSTGRES_PASSWORD}@${DB_HOST:-postgres_db}:5432/photos
       PHOTO_DIR: /data/photos
+      PHOTO_HOST_DIR: /mnt/data/media/photos   # only shown on the statistics page
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:-admin}
       BIND: 0.0.0.0:5104
       RUST_LOG: info
     ports:
       - "5104:5104"
+    healthcheck:
+      test: ["CMD", "photoalbum", "--healthcheck"]
+      interval: 30s
+      timeout: 5s
+      start_period: 20s
+      retries: 3
+    stop_grace_period: 60s
     volumes:
       - /mnt/data/media/photos:/data/photos
 
   # run the test suite: docker compose run --rm test
+  db-test:
+    image: postgres:16-alpine
+    profiles: ["test"]
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: test
+    tmpfs:
+      - /var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 2s
+      retries: 20
+
   test:
     build:
       context: .
@@ -40,11 +46,11 @@ services:
     image: photoalbum-test
     profiles: ["test"]
     depends_on:
-      db:
+      db-test:
         condition: service_healthy
     working_dir: /app
     environment:
-      DATABASE_URL: postgres://postgres:${POSTGRES_PASSWORD}@db:5432/postgres
+      DATABASE_URL: postgres://postgres:test@db-test:5432/postgres
       CARGO_TARGET_DIR: /target
     volumes:
       - .:/app
@@ -95,7 +101,12 @@ services:
       - ./tests/e2e:/e2e:ro
     command: ["node", "/e2e/run.js"]
 
+networks:
+  # network of the existing PostgreSQL server (postgres_db)
+  shared-db:
+    external: true
+    name: ${DB_NETWORK:-postgresql-db_postgres_network}
+
 volumes:
-  pgdata:
   cargo-registry:
   test-target:

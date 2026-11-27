@@ -2,7 +2,8 @@
 const $ = s => document.querySelector(s);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const fmtSize = b => { const u = ['B','KB','MB','GB','TB','PB']; let i = 0; while (b >= 1024 && i < u.length - 1) { b /= 1024; i++; } return (i ? b.toFixed(i > 2 ? 2 : 1) : b) + ' ' + u[i]; };
-const fmtDate = d => d ? new Date(d).toLocaleString(undefined, {dateStyle:'medium', timeStyle:'short'}) : '—';
+// 24-hour clock everywhere, e.g. "Oct 16, 2026, 19:20"
+const fmtDate = d => d ? new Date(d).toLocaleString(undefined, {year:'numeric', month:'short', day:'numeric', hour:'2-digit', minute:'2-digit', hourCycle:'h23'}) : '—';
 
 /* ---------- icons (inline SVG, no emoji fonts needed) ---------- */
 const ICONS = {
@@ -106,24 +107,34 @@ function listParams() {
   if (S.view === 'album') p.set('album', S.album.id);
   return p;
 }
+let loadSeq = 0;   // only the newest request may update the list (searches can finish out of order)
 async function loadPhotos(reset, page) {
-  if (S.loading) return;
-  if (reset) { S.page = 0; S.photos = []; if (!S.seed) S.seed = Math.random().toString(36).slice(2); }
-  if (page !== undefined) { S.page = page; S.photos = []; }
+  const fresh = reset || page !== undefined;
+  if (S.loading && !fresh) return;   // infinite scroll: one "load more" at a time
+  if (fresh) {
+    // a new result set: a selection made in the old one must not linger invisibly (and get deleted/moved)
+    if (S.selecting) exitSelect();
+    S.page = reset ? 0 : page;
+    if (reset && !S.seed) S.seed = Math.random().toString(36).slice(2);
+  }
+  const my = ++loadSeq;
   S.loading = true;
   try {
     const p = listParams(); p.set('page', S.page); p.set('page_size', S.settings.page_size);
     const d = await api('/photos?' + p);
+    if (my !== loadSeq) return;   // a newer request was started meanwhile
+    if (fresh) S.photos = [];
     S.photos.push(...d.photos); S.hasMore = d.has_more; S.total = d.total; S.pages = d.pages; S.curPage = d.page;
     if (!paged()) S.page++;
-    renderPhotos(reset || page !== undefined);
+    renderPhotos(fresh);
     if (page !== undefined) $('.main').scrollTo({top:0});
-  } catch (e) { toast(e.message, true); } finally { S.loading = false; }
+  } catch (e) { if (my === loadSeq) toast(e.message, true); }
+  finally { if (my === loadSeq) S.loading = false; }
 }
 function card(p, i) {
   const ratio = p.width && p.height ? `width="${p.width}" height="${p.height}"` : '';
   return `<div class="card" data-i="${i}" style="animation-delay:${(i%20)*20}ms">
-    <img loading="lazy" src="/api/photos/${p.id}/thumb" ${ratio} alt="${esc(p.title)}">
+    ${cardImg(p, ratio)}
     ${S.me.is_admin && p.owner_id !== S.me.id ? `<span class="owner-chip">@${esc(p.owner)}</span>` : ''}
     <button class="fav ${p.favorite ? 'on' : ''}" data-fav="${i}" title="Favorite">♥</button>
     <div class="ov"><b>${esc(p.title || p.original_name)}</b><small>${fmtDate(p.taken_at || p.uploaded_at)}</small></div></div>`;
@@ -147,7 +158,7 @@ function renderPhotos(reset) {
       $('#editAlbum').onclick = () => albumModal(S.album);
       $('#delAlbum').onclick = safe(async () => {
         if (!confirm('Delete this album? Photos will be kept.')) return;
-        await api('/albums/' + S.album.id, {method:'DELETE'}); toast('Album deleted'); go('albums');
+        await api('/albums/' + S.album.id, {method:'DELETE'}); S.albumsAt = 0; toast('Album deleted'); go('albums');
       });
     }
     $('#grid').onclick = e => {
@@ -245,20 +256,78 @@ const toggleFav = safe(async (i, btn) => {
 });
 
 /* ---------- lightbox ---------- */
+// files are served unchanged (fast, cached); a saved rotation is applied by the browser with CSS
+const thumbUrl = p => `/api/photos/${p.id}/thumb`;
+const fileUrl = p => `/api/photos/${p.id}/file`;
+const quarter = r => ((r % 180) + 180) % 180 === 90;
+function cardImg(p, ratio) {
+  const img = `<img loading="lazy" decoding="async" src="${thumbUrl(p)}" alt="${esc(p.title)}"`;
+  if (!p.rotation || !p.width || !p.height) return `${img} ${ratio}>`;
+  // box with the turned shape; the stored thumbnail is turned inside it
+  const w = quarter(p.rotation) ? (p.height / p.width * 100).toFixed(3) + '%' : '100%';
+  return `<div class="rimg" style="aspect-ratio:${p.width}/${p.height}">${img} style="width:${w};height:auto;rotate:${p.rotation}deg"></div>`;
+}
+const preloaded = new Map();   // keeps the neighbours' full images warm for instant arrow navigation
+function preload(p) {
+  if (!p || preloaded.has(p.id)) return;
+  const im = new Image(); im.decoding = 'async'; im.src = fileUrl(p);
+  preloaded.set(p.id, im);
+  if (preloaded.size > 8) preloaded.delete(preloaded.keys().next().value);
+}
 function openLightbox(i) {
   S.idx = i; $('#lightbox').classList.remove('hidden'); resetZoom();
-  const p = S.photos[i];
-  $('#lbImg').src = `/api/photos/${p.id}/thumb`;
-  const full = new Image(); full.onload = () => { if (S.photos[S.idx]?.id === p.id) $('#lbImg').src = full.src; };
-  full.src = `/api/photos/${p.id}/file`;
+  S.rotPending = 0;   // an unsaved rotation of the previous photo is dropped
+  const p = S.photos[i], img = $('#lbImg');
+  $('#lbRot').classList.remove('spin');   // no turning animation while browsing
+  fitLightbox();   // final size right away: the thumbnail placeholder and the full photo use the same box
+  const cached = preloaded.get(p.id);
+  if (cached?.complete && cached.naturalWidth) img.src = cached.src;   // already loaded: show it directly
+  else {
+    img.src = thumbUrl(p);
+    const full = new Image(); full.decoding = 'async';
+    full.onload = () => { if (S.photos[S.idx]?.id === p.id) img.src = full.src; };
+    full.src = fileUrl(p);
+    preloaded.set(p.id, full);
+  }
+  preload(S.photos[i + 1]); preload(S.photos[i - 1]);
   renderInfo();
   if (i >= S.photos.length - 3 && S.hasMore) loadPhotos(false);
 }
+/* size + rotation of the viewer image. The saved rotation and an unsaved preview are both applied with
+   CSS, so browsing never waits for the server. The box is sized up front (no jump from thumbnail to photo). */
+function fitLightbox() {
+  const p = S.photos[S.idx], img = $('#lbImg'), rot = $('#lbRot');
+  if (!p) return;
+  const total = (p.rotation || 0) + (S.rotPending || 0);
+  rot.style.rotate = total + 'deg';
+  const note = $('#rotNote');
+  if (note) note.textContent = S.rotPending % 360 ? `Rotated ${((S.rotPending % 360) + 360) % 360}° · not saved yet` : '';
+  if (!p.width || !p.height) { img.style.width = img.style.height = ''; img.style.maxWidth = img.style.maxHeight = ''; return; }
+  // stored image size (as the browser shows it) = displayed size turned back by the saved rotation
+  const [nw, nh] = quarter(p.rotation || 0) ? [p.height, p.width] : [p.width, p.height];
+  const [fw, fh] = quarter(total) ? [nh, nw] : [nw, nh];   // footprint on screen
+  const st = $('.lb-stage').getBoundingClientRect();
+  const k = Math.min(st.width * 0.92 / fw, st.height * 0.92 / fh, 1);
+  img.style.maxWidth = img.style.maxHeight = 'none';
+  img.style.width = Math.round(nw * k) + 'px';
+  img.style.height = Math.round(nh * k) + 'px';
+}
+function rotatePreview(delta) {
+  if (!S.photos[S.idx]) return;
+  resetZoom();
+  const rot = $('#lbRot');
+  rot.classList.add('spin'); clearTimeout(rot._t); rot._t = setTimeout(() => rot.classList.remove('spin'), 350);
+  S.rotPending = (S.rotPending || 0) + delta;
+  fitLightbox();
+}
+window.addEventListener('resize', () => { if (!$('#lightbox').classList.contains('hidden')) fitLightbox(); });
+
 /* zoom (mouse wheel) & pan (drag) */
 const Z = { s:1, x:0, y:0, drag:null };
 function applyZoom() {
   const img = $('#lbImg');
-  img.style.transform = `translate(${Z.x}px, ${Z.y}px) scale(${Z.s})`;
+  // zoom lives on its own layer above the rotation, so it works the same for turned photos
+  $('#lbZoom').style.transform = Z.s === 1 && !Z.x && !Z.y ? '' : `translate(${Z.x}px, ${Z.y}px) scale(${Z.s})`;
   img.classList.toggle('zoomed', Z.s > 1);
   let ind = $('#zoomInd');
   if (!ind) { ind = document.createElement('div'); ind.id = 'zoomInd'; ind.className = 'zoom-ind'; $('.lb-stage').append(ind); }
@@ -266,18 +335,18 @@ function applyZoom() {
 }
 function resetZoom() { Z.s = 1; Z.x = 0; Z.y = 0; applyZoom(); }
 function clampPan() {
-  // keep at least part of the image inside the stage
-  const img = $('#lbImg'), w = img.offsetWidth, h = img.offsetHeight;
-  Z.x = Math.min(w * 0.9, Math.max(-w * Z.s + w * 0.1, Z.x));
-  Z.y = Math.min(h * 0.9, Math.max(-h * Z.s + h * 0.1, Z.y));
+  // keep the zoomed layer covering the stage (no empty side bigger than the photo's own margin)
+  const st = $('#lbZoom'), w = st.offsetWidth, h = st.offsetHeight;
+  Z.x = Math.min(0, Math.max(w - w * Z.s, Z.x));
+  Z.y = Math.min(0, Math.max(h - h * Z.s, Z.y));
 }
 $('.lb-stage').addEventListener('wheel', e => {
   e.preventDefault();
-  const img = $('#lbImg'), r = img.getBoundingClientRect();
+  const r = $('.lb-stage').getBoundingClientRect();   // the zoom layer is the stage, in screen coordinates
   const ns = Math.min(10, Math.max(1, Z.s * (e.deltaY < 0 ? 1.15 : 1 / 1.15)));
   if (ns === 1) return resetZoom();
   // zoom towards the cursor: keep the point under the mouse fixed
-  const px = (e.clientX - r.left) / Z.s, py = (e.clientY - r.top) / Z.s;
+  const px = (e.clientX - r.left - Z.x) / Z.s, py = (e.clientY - r.top - Z.y) / Z.s;   // point in layer coordinates
   Z.x += px * (Z.s - ns); Z.y += py * (Z.s - ns); Z.s = ns;
   clampPan(); applyZoom();
 }, {passive:false});
@@ -303,13 +372,21 @@ function toggleInfo(force) {
 $('#lbToggle').onclick = e => { e.stopPropagation(); toggleInfo(); };
 toggleInfo(!!localStorage.lbHideInfo);
 $('#lbPrev').onclick = () => step(-1); $('#lbNext').onclick = () => step(1); $('#lbClose').onclick = closeLightbox;
-$('.lb-stage').onclick = e => { if (e.target.classList.contains('lb-stage')) closeLightbox(); };
+$('.lb-stage').onclick = e => { if (e.target.classList.contains('lb-stage') || e.target.id === 'lbRot' || e.target.id === 'lbZoom') closeLightbox(); };
 
-async function ensureAlbums() { S.albums = await api('/albums'); return S.albums; }
+async function ensureAlbums() { S.albums = await api('/albums'); S.albumsAt = Date.now(); return S.albums; }
+/** albums for the viewer: cached for a minute instead of one request per photo */
+async function cachedAlbums() {
+  if (S.albums && Date.now() - (S.albumsAt || 0) < 60000) return S.albums;
+  // share one request between quick successive calls (fast arrow-key navigation)
+  S.albumsP ??= ensureAlbums().finally(() => { S.albumsP = null; });
+  return S.albumsP;
+}
 
 async function renderInfo() {
   const p = S.photos[S.idx]; if (!p) return;
-  const albums = (await ensureAlbums().catch(() => [])).filter(a => a.owner_id === p.owner_id);
+  const albums = (await cachedAlbums().catch(() => [])).filter(a => a.owner_id === p.owner_id);
+  if (S.photos[S.idx] !== p) return;   // the user moved on while albums were loading
   const camera = [p.camera_make, p.camera_model].filter(Boolean).join(' ');
   $('#lbInfo').innerHTML = `
     <div class="actions" style="justify-content:space-between">
@@ -322,7 +399,7 @@ async function renderInfo() {
       <dt>Taken</dt><dd>${fmtDate(p.taken_at)}</dd>
       <dt>Uploaded</dt><dd>${fmtDate(p.uploaded_at)}</dd>
       <dt>Camera</dt><dd>${esc(camera) || '—'}</dd>
-      <dt>Dimensions</dt><dd>${p.width ?? '?'} × ${p.height ?? '?'}</dd>
+      <dt>Dimensions</dt><dd>${p.width ?? '?'} × ${p.height ?? '?'}<span class="rotctl"><button type="button" class="mini" id="rotL" title="Rotate left (Shift+R) – saved with Save changes">↺</button><button type="button" class="mini" id="rotR" title="Rotate right (R) – saved with Save changes">↻</button></span><span class="rot-pending" id="rotNote"></span></dd>
       <dt>Size</dt><dd>${fmtSize(p.size_bytes)} · ${esc(p.mime)}</dd>
       <dt>File</dt><dd>${esc(p.original_name)}</dd>
       <dt>Owner</dt><dd>@${esc(p.owner)}</dd>
@@ -351,15 +428,31 @@ async function renderInfo() {
       : '<p class="muted">No EXIF data in this photo.</p>';
     $('#iExif').textContent = 'ⓘ Hide EXIF';
   });
-  $('#iFav').onclick = () => toggleFav(S.idx, $(`[data-fav="${S.idx}"]`));
+  const at = () => S.photos.indexOf(p) >= 0 ? S.photos.indexOf(p) : S.photos.findIndex(x => x.id === p.id);
+  $('#iFav').onclick = () => { const i = at(); if (i >= 0) toggleFav(i, $(`[data-fav="${i}"]`)); };
+  $('#rotL').onclick = () => rotatePreview(-90);
+  $('#rotR').onclick = () => rotatePreview(90);
+  fitLightbox();   // keep the note when the panel is re-rendered
   $('#lbInfo').querySelectorAll('[data-tag]').forEach(t => t.onclick = () => { closeLightbox(); $('#search').value = t.dataset.tag; doSearch(); });
   $('#iForm').onsubmit = safe(async e => {
     e.preventDefault(); const f = new FormData(e.target);
-    const u = await api('/photos/' + p.id, {method:'PATCH', body:{
+    const body = {
       title:f.get('title'), description:f.get('description'),
-      tags:f.get('tags').split(',').map(s => s.trim()).filter(Boolean), album_id:+f.get('album_id')}});
-    S.photos[S.idx] = u; toast('Saved'); renderInfo();
-    const el = $(`.card[data-i="${S.idx}"] .ov b`); if (el) el.textContent = u.title || u.original_name;
+      tags:f.get('tags').split(',').map(s => s.trim()).filter(Boolean), album_id:+f.get('album_id')};
+    if (S.rotPending % 360) body.rotation = (((p.rotation + S.rotPending) % 360) + 360) % 360;
+    const u = await api('/photos/' + p.id, {method:'PATCH', body});
+    const i = at(); if (i >= 0) S.photos[i] = u;
+    if (u.rotation !== p.rotation) {
+      // saved: the preview becomes the stored rotation (same angle, so nothing moves) and the grid card follows
+      // -90° preview and 270° saved look the same: switch without animating (no 360° spin)
+      S.rotPending = 0;
+      if (i === S.idx) { const rot = $('#lbRot'); clearTimeout(rot._t); rot.classList.remove('spin'); fitLightbox(); }
+      const cd = $(`.card[data-i="${i}"]`);
+      const old = cd?.querySelector(':scope > .rimg, :scope > img');
+      if (old) old.outerHTML = cardImg(u, u.width && u.height ? `width="${u.width}" height="${u.height}"` : '');
+    }
+    toast('Saved'); if (i === S.idx) renderInfo();
+    const el = $(`.card[data-i="${i}"] .ov b`); if (el) el.textContent = u.title || u.original_name;
   });
   $('#iDel').onclick = safe(async () => {
     if (!confirm('Delete this photo permanently?')) return;
@@ -374,7 +467,7 @@ async function renderAlbums() {
   $('#content').innerHTML = `<div class="head"><div><h1>Albums</h1><p class="muted">${albums.length} albums</p></div>
     <button class="btn primary" id="newAlbum">＋ New album</button></div>
     ${albums.length ? `<div class="albums">${albums.map((a, i) => `<div class="album" data-i="${i}">
-      <div class="cover">${a.cover ? `<img loading="lazy" src="/api/photos/${a.cover}/thumb">` : '▦'}</div>
+      <div class="cover">${a.cover ? `<img loading="lazy" src="/api/photos/${a.cover}/thumb" ${a.cover_rotation ? `class="${quarter(a.cover_rotation) ? 'q' : ''}" style="rotate:${a.cover_rotation}deg"` : ''}>` : '▦'}</div>
       <b>${esc(a.name)}</b><small class="muted">${a.count} photos</small>${a.count ? ` <a class="btn sm" href="/api/export?album=${a.id}" data-exp title="Export album as ZIP" style="margin-top:6px">⤓ ZIP</a>` : ''}<small class="muted">${S.me.is_admin && a.owner_id !== S.me.id ? ' · @' + esc(a.owner) : ''}</small></div>`).join('')}</div>`
       : `<div class="empty"><div class="big">${ico('folder', 56)}</div><h3>No albums yet</h3><p>Create an album to organize your photos.</p></div>`}`;
   $('#newAlbum').onclick = () => albumModal();
@@ -390,6 +483,7 @@ function albumModal(a) {
   $('#aForm').onsubmit = safe(async e => {
     e.preventDefault(); const f = new FormData(e.target);
     const body = {name:f.get('name'), description:f.get('description')};
+    S.albumsAt = 0;
     if (a) { await api('/albums/' + a.id, {method:'PATCH', body}); Object.assign(a, body); closeModal(); go('album', a); }
     else { await api('/albums', {body}); closeModal(); go('albums'); }
   });
@@ -399,14 +493,14 @@ function albumModal(a) {
 async function renderUsers() {
   const users = await api('/users');
   $('#content').innerHTML = `<div class="head"><div><h1>Users</h1><p class="muted">Manage who can access the album</p></div></div>
-    <div class="panel"><h3>Add user</h3>
+    <div class="panel full"><h3>Add user</h3>
       <form id="uForm" class="form-row">
         <label>Username<input name="username" required></label>
         <label>Password<input name="password" type="password" required minlength="4"></label>
         <label class="check"><input type="checkbox" name="is_admin"> Admin</label>
         <button class="btn primary">Create</button>
       </form></div>
-    <div class="panel"><table><thead><tr><th>User</th><th>Role</th><th>Photos</th><th>Storage</th><th>Created</th><th></th></tr></thead><tbody>
+    <div class="panel full"><table><thead><tr><th>User</th><th>Role</th><th>Photos</th><th>Storage</th><th>Created</th><th></th></tr></thead><tbody>
       ${users.map(u => `<tr><td><b>${esc(u.username)}</b></td><td>${u.is_admin ? '<span class="badge">Admin</span>' : 'Member'}</td>
         <td>${u.photos}</td><td>${fmtSize(u.bytes)}</td><td class="muted">${new Date(u.created_at).toLocaleDateString()}</td>
         <td><div class="actions" style="justify-content:flex-end"><button class="btn sm" data-pw="${u.id}">Reset password</button>
@@ -506,7 +600,14 @@ function passwordModal() {
 const EFFECT_LABELS = {fade:'Fade', slide:'Slide', zoom:'Zoom', kenburns:'Ken Burns (slow pan & zoom)', none:'None (cut)'};
 const SS = { on:false, idx:0, paused:false, elapsed:0, last:0, raf:0, cur:0, hideT:0, busy:false };
 const ssLayers = () => [$('#ssA'), $('#ssB')];
-const ssUrl = p => `/api/photos/${p.id}/file`;
+const ssUrl = p => fileUrl(p);
+/** the saved rotation is applied to the inner image, so it never mixes with the slide/zoom animations */
+function ssPlace(im, p) {
+  const r = p.rotation || 0, W = innerWidth, H = innerHeight;
+  im.style.rotate = r ? r + 'deg' : '';
+  if (quarter(r)) Object.assign(im.style, { width: H + 'px', height: W + 'px', left: (W - H) / 2 + 'px', top: (H - W) / 2 + 'px' });
+  else Object.assign(im.style, { width: '', height: '', left: '', top: '' });
+}
 function startSlideshow(from) {
   if (!S.photos.length) return;
   const st = S.settings;
@@ -514,7 +615,7 @@ function startSlideshow(from) {
   const el = $('#slideshow');
   el.className = 'slideshow fx-' + (st.slideshow_effect || 'fade') + (st.slideshow_progress === false ? ' noprogress' : '');
   el.style.setProperty('--dur', (st.slideshow_interval + 1.5) + 's');
-  ssLayers().forEach(l => { l.className = 'ss-img'; l.removeAttribute('src'); });
+  ssLayers().forEach(l => { l.className = 'ss-img'; delete l.dataset.has; l.firstElementChild.removeAttribute('src'); });
   $('#ssPlay').textContent = '❚❚';
   document.documentElement.requestFullscreen?.().catch(() => {});
   ssShow(SS.idx, 1);
@@ -557,17 +658,18 @@ async function ssShow(i, dir) {
   const [inc, out] = SS.cur ? ssLayers() : ssLayers().reverse();
   const img = new Image(); img.src = ssUrl(p);
   try { await img.decode(); } catch {}
-  if (!SS.on) return;
+  if (!SS.on) { SS.busy = false; return; }
   $('#slideshow').classList.toggle('back', dir < 0);
   inc.style.setProperty('--kx', (Math.random() * 6 - 3).toFixed(1) + '%');
   inc.style.setProperty('--ky', (Math.random() * 6 - 3).toFixed(1) + '%');
-  inc.className = 'ss-img enter'; inc.src = img.src;
+  inc.className = 'ss-img enter'; ssPlace(inc.firstElementChild, p); inc.firstElementChild.src = img.src; inc.dataset.has = '1';
   void inc.offsetWidth;                              // restart the CSS transition
   inc.className = 'ss-img show';
-  if (out.getAttribute('src')) out.className = 'ss-img leave';
+  if (out.dataset.has) out.className = 'ss-img leave';
   SS.cur = 1 - SS.cur;
   $('#ssTitle').textContent = p.title || p.original_name;
-  $('#ssInfo').textContent = `${i + 1} / ${S.total ?? S.photos.length}`;
+  const offset = paged() ? (S.curPage || 0) * S.settings.page_size : 0;
+  $('#ssInfo').textContent = `${offset + i + 1} / ${S.total ?? S.photos.length}`;
   SS.busy = false;
   const next = S.photos[(i + 1) % S.photos.length];   // preload the next photo
   if (next) new Image().src = ssUrl(next);
@@ -597,7 +699,7 @@ async function renderStatistics() {
   if (!S.me.is_admin) return go('photos');
   const d = await api('/admin/stats'), t = d.totals, pct = n => t.photos ? Math.round(n / t.photos * 100) + '%' : '—';
   const tile = (k, v, sub = '') => `<div class="tile"><small>${k}</small><b>${v}</b>${sub ? `<span class="muted">${sub}</span>` : ''}</div>`;
-  const disk = d.disk ? `<div class="panel wide"><h3>Disk (${esc('/mnt/data/media/photos')})</h3>
+  const disk = d.disk ? `<div class="panel wide"><h3>Disk (${esc(d.disk.path)})</h3>
       <div class="track big"><i style="width:${(1 - d.disk.free / d.disk.total) * 100}%"></i></div>
       <p class="muted">${fmtSize(d.disk.total - d.disk.free)} used of ${fmtSize(d.disk.total)} · ${fmtSize(d.disk.free)} free · photos use ${fmtSize(t.bytes)}</p></div>` : '';
   $('#content').innerHTML = `<div class="head"><div><h1>Statistics</h1><p class="muted">Library overview · visible to administrators only</p></div></div>
@@ -739,10 +841,12 @@ document.addEventListener('keydown', e => {
   }
   if (!$('#lightbox').classList.contains('hidden')) {
     if (e.key === 's' && !typing) return startSlideshow(S.idx);
-    if (e.key === 'Escape') closeLightbox();
+    if (e.key === 'Escape') { if (typing) document.activeElement.blur(); else closeLightbox(); }
     if (typing) return;
     if (e.key === 'ArrowLeft') step(-1); if (e.key === 'ArrowRight') step(1);
     if (e.key === 'i') toggleInfo();
+    if (e.key === 'r') rotatePreview(90);
+    if (e.key === 'R') rotatePreview(-90);
     if (e.key === 'f') toggleFav(S.idx, $(`[data-fav="${S.idx}"]`));
   } else if (e.key === 'Escape' && !S.uploading) closeModal();
   else if (e.key === '/' && !typing) { e.preventDefault(); $('#search').focus(); }

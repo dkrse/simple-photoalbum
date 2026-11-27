@@ -4,6 +4,106 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and the project follows [Semantic Versioning](https://semver.org/).
 
+## [0.14.0] - 2026-11-27
+### Changed: browsing is fast and smooth
+- **Rotation no longer costs any time.** The server used to re-encode rotated photos on every request (measured: 87 ms instead of 5 ms for a 400 kB photo, several times more for large ones). It now always sends the stored files, and the **browser turns them with CSS**. Measured afterwards: 4 ms rotated and unrotated alike, same bytes, same ETag. Rotation stays metadata only, one number in the database, and no file changes.
+- **No flicker when switching photos:** the photo gets its final size straight away, so the thumbnail placeholder and the full photo use the same box. It no longer jumps from 640 px to full size.
+- **Instant arrow navigation:** the previous and next photos are loaded in advance.
+- The turning animation runs only when you click ↺/↻. It no longer runs while browsing, and the photo doesn't spin 360° after saving (−90° preview → 270° saved).
+- Grid cards, album covers and the slideshow turn rotated photos with CSS. In the slideshow the rotation is on the inner image, so the Slide and Zoom animations still move the right way.
+### Fixed
+- Mouse-wheel zoom on turned photos drifted away from the cursor. Zoom now has its own layer above the rotation and stays on the point under the cursor at any angle.
+### Tests
+- E2E: no size jump while browsing (with full photos slowed down), no turning animation while browsing, preloaded neighbours, a turned photo in the grid and in the slideshow, and zoom on a turned photo (37 in total). Backend rotation tests now check that rotated photos are sent as the unchanged stored files (59 in total).
+
+## [0.13.1] - 2026-11-27
+### Fixed
+- **A turned photo was not centred.** When the preview turned a portrait photo to landscape, it sat lower, with a black band only at the top (measured: 217 px at the top, 123 px at the bottom).
+  - Cause: before turning, the image is taller than the stage, and the CSS grid then placed it from the top instead of the middle, so it pivoted around the wrong centre.
+  - The photo is now centred absolutely in the viewer, so there are equal black bands at the top and bottom (or left and right) before, during and after saving.
+### Added
+- E2E test: a portrait photo stays centred after every quarter turn in the preview and after saving, and mouse-wheel zoom still stays on the point under the cursor (35 e2e tests).
+### Documentation
+- README: current version and test counts at the top, the 24-hour clock in the feature list, and rotation as metadata only in the storage layout. Test times now cover 59 backend and 35 e2e tests. The note about renaming files from old versions on startup is gone, since that migration was removed.
+
+## [0.13.0] - 2026-11-27
+### Added
+- **Rotating photos** in the viewer: small ↺ ↻ buttons next to *Dimensions* in the details panel, or the `R` / `Shift+R` keys.
+  - A click only shows the turn, with the note "Rotated 90° · not saved yet". It is stored with **Save changes**, together with title, description, tags and album. Moving to another photo without saving drops it.
+  - **Metadata only:** the rotation and the displayed width/height are stored in the database (migration `0009`, column `rotation`). No file is ever written or changed: the original, the thumbnail and the HEIC preview stay as they are, and the hash and duplicate check stay valid. The rotated view and thumbnail are rendered in memory when requested, and the rotation is part of the URL and ETag, so the browser cache never shows the old orientation.
+  - Downloads and ZIP exports give the untouched original. Album covers and the slideshow show the rotation.
+  - API: `PATCH /api/photos/:id` with `rotation` (0/90/180/270), and `POST /api/photos/:id/rotate` (`degrees`: 90, -90, 180).
+- Tests: 4 backend rotation tests, including that rotation touches no file at all (59 in total), and an e2e test for preview, keyboard, dropping and saving (34 in total).
+### Removed
+- The one-time storage migration (`<hash>.<ext>` to `<hash>`) and its tests. The only installation was converted long ago, and startup now never touches the photo disk. The table `app_meta` stays, because its migration has already run.
+
+## [0.12.1] - 2026-11-27
+### Fixed
+- **The HDD can stay asleep:** the app no longer touches the photo disk when it starts. Before, every start (server reboot, Docker restart, deploy) created `.thumbs` and listed `.thumbs/` and `.previews/` for the old storage-layout migration, which woke the disk.
+  - The one-time migration is now recorded in the new table `app_meta` (migration `0008`) and skipped afterwards.
+  - Folders are created only when the first photo is stored.
+  - Measured: 0 reads and writes on `sda` over 2 minutes idle (with health checks running) and during a restart.
+### Added
+- Tests: the storage migration runs only once and then does no directory scan. Health and metadata requests (`/api/me`, `/photos`, `/albums`, `/stats`, settings) don't touch the photo directory. 57 backend tests in total.
+
+## [0.12.0] - 2026-11-27
+### Changed
+- **The app uses the existing PostgreSQL server** (container `postgres_db`, database **`photos`**, user `postgres`), as the original brief asked. It no longer starts its own database container. The app joins the network `postgresql-db_postgres_network`, which can be changed with `DB_HOST` and `DB_NETWORK`.
+- Data moved from the old app database into `postgres_db/photos` with `pg_dump`/`psql` while the app was stopped. Everything matched: 4 users, 286 photos, 2 albums, 11 sessions, migration 7. Sessions were kept, so nobody had to sign in again.
+- Backend tests run against their own throwaway PostgreSQL (`db-test`, in memory) and never create databases on the shared server.
+- `.env.example` and the README (requirements, installation, configuration, backup, uninstall) describe the shared database.
+- The old container `photoalbum-db-1` and its volume `photoalbum_pgdata` were deleted once the move was checked.
+
+## [0.11.0] - 2026-11-27
+Review for speed, stability and bugs.
+### Performance
+- Photos, thumbnails and previews are **streamed** instead of read into memory. They are sent with `Content-Length`, `ETag` (the content hash) and `Cache-Control: immutable`, and `If-None-Match` gets `304 Not Modified`.
+- **gzip/brotli compression** for JSON and static files (photo list ~28 kB → ~5 kB). Images and ZIP files are not compressed.
+- New database indexes (migration `0007`): album pages and covers, date-taken sort, favorites, and sessions by user.
+- The viewer no longer loads the album list for every photo. It is cached for 60 s and shared between quick calls. Thumbnails use `decoding="async"`.
+### Stability
+- `GET /api/health` and a Docker healthcheck (`photoalbum --healthcheck`).
+- Graceful shutdown on SIGTERM (`stop_grace_period: 60s`).
+- A limit on how many images are decoded at once (one per CPU core, up to 8).
+- A database connection pool with an acquire timeout.
+### Fixed (found in the code review)
+- **A hidden selection was deleted:** photos selected before a search, sort change or page change stayed selected without being visible, and Delete or Move acted on them too. A new result set now clears the selection.
+- **Upload and delete of the same picture at the same time:** they could leave a row without a file, or delete files of a new upload. This includes two HEIC uploads of the same file sharing a work directory. Per-hash locks fix it, files are only deleted when no row uses them, and every HEIC conversion gets its own work directory.
+- Files were left on disk when saving to the database failed (for example when the album was deleted during the upload).
+- **ZIP export of an album with a non-ASCII name** ("Été 2024") failed with 500, and **downloads of non-ASCII file names** lost their name. Headers now carry an ASCII fallback plus `filename*=UTF-8''…`.
+- Search matched EXIF **tag names** ("make", "gps" matched almost everything). It now searches only the values.
+- The ZIP export could fail on rare name collisions. Names inside the archive are now always unique.
+- `page` values that are too large caused a 500 (integer overflow). They are now clamped.
+- Slow search answers could overwrite newer ones. Only the newest request updates the list now.
+- With fast navigation in the viewer, the form could show a different photo than the one being saved. The panel and its buttons are now tied to their own photo.
+- The slideshow counter was wrong on numbered pages.
+- Esc in a viewer text field closed the viewer and discarded what you typed. It now only leaves the field.
+- Changing your own password now signs out your other sessions.
+- Two deletes of the same photo at once: the second now gets 404 instead of 500.
+- The storage migration creates missing folders. The statistics page shows the real photo directory (`PHOTO_HOST_DIR`).
+- The temporary ZIP is deleted even when the export worker fails.
+### Tests
+- Backend: **55** tests (+17). Frontend e2e: **33** tests (+7). The details are in the README.
+
+## [0.10.1] - 2026-11-27
+### Changed
+- **24-hour clock:** all dates and times are shown in 24-hour format (for example "Oct 16, 2026, 19:20" instead of "7:20 PM").
+- **Users page:** the "Add user" panel and the user table span the full width, up to the right edge.
+- The screenshots were retaken (users page, 24-hour times).
+### Added
+- 11 new browser e2e tests (26 in total):
+  - 24-hour dates,
+  - users page (width, create, duplicate name, password reset, delete, no self-delete),
+  - password change dialog,
+  - albums in the UI (create, open, rename, ZIP, delete),
+  - search and the empty state,
+  - favorites,
+  - numbered pages,
+  - ZIP export of the view,
+  - theme kept after a reload,
+  - mobile menu,
+  - logout.
+
 ## [0.10.0] - 2026-11-27
 ### Added
 - Slideshow setting **"Show progress bar (time to the next photo)"**, a checkbox in Settings → Slideshow (migration `0006`, `slideshow_progress`, on by default). When it is off, the time bar at the bottom of the slideshow is hidden.

@@ -377,7 +377,7 @@ test('slideshow: starts from the viewer, advances by itself, pause, navigation, 
   const r = await p.$eval('#slideshow', e => { const b = e.getBoundingClientRect(); return [b.width, b.height]; });
   eq(r, [1440, 900], 'full window');
   eq(await p.evaluate(() => SS.idx), 1, 'starts at the opened photo');
-  await waitFor(p, () => document.querySelector('.ss-img.show')?.getAttribute('src'));
+  await waitFor(p, () => document.querySelector('.ss-img.show')?.dataset.has);
   // advances automatically after ~1 s
   await waitFor(p, () => SS.idx === 2, null, 5000);
   await waitFor(p, () => document.querySelector('#ssInfo').textContent.startsWith('3 /'), null, 5000);   // counter follows
@@ -414,10 +414,493 @@ test('slideshow: starts from the viewer, advances by itself, pause, navigation, 
     await pageApi(p, '/me/settings', { method: 'PUT', body: { ...st, slideshow_effect: fx, slideshow_interval: 1 } });
     await p.evaluate(async () => { S.settings = await api('/me/settings'); });
     await p.keyboard.press('s');
-    await waitFor(p, () => { const i = document.querySelector('.ss-img.show'); return i && i.getAttribute('src') && +getComputedStyle(i).opacity > 0.5; }, null, 5000);
+    await waitFor(p, () => { const i = document.querySelector('.ss-img.show'); return i && i.dataset.has && +getComputedStyle(i).opacity > 0.5; }, null, 5000);
     assert(await p.$eval('#slideshow', (e, fx) => e.classList.contains('fx-' + fx), fx), fx + ' class');
     await p.keyboard.press('Escape'); await sleep(200);
   }
+  await pageApi(p, '/me/settings', { method: 'PUT', body: st });
+  await p.close();
+});
+
+test('dates use the 24-hour clock', async () => {
+  const p = await newPage();
+  await login(p, 'alice', 'alice123');
+  await p.waitForSelector('.card');
+  // a fixed afternoon time is shown as 13:05, never "1:05 PM"
+  eq(await p.evaluate(() => fmtDate('2026-03-04T13:05:00')).then(s => /13:05/.test(s)), true, 'fmtDate 13:05');
+  const all = await p.$$eval('.card .ov small', e => e.map(x => x.textContent));
+  assert(all.length > 0, 'card dates');
+  for (const t of all) assert(!/\b(AM|PM)\b/i.test(t) && /\b\d{2}:\d{2}\b/.test(t), 'card date: ' + t);
+  await click(p, '.card[data-i="0"]');
+  await p.waitForSelector('.meta');
+  const meta = await p.$$eval('.meta dd', e => e.map(x => x.textContent));
+  assert(meta.some(t => /\b\d{2}:\d{2}\b/.test(t)) && !meta.some(t => /\b(AM|PM)\b/.test(t)), 'viewer dates: ' + meta.slice(0, 2));
+  await p.close();
+});
+
+test('users page (admin): full width, create, reset password, delete', async () => {
+  const p = await newPage();
+  await login(p, 'admin', 'admin');
+  await click(p, '#nav a[data-v="users"]');
+  await p.waitForSelector('#uForm');
+  const w = await p.evaluate(() => {
+    const c = document.querySelector('#content'), cs = getComputedStyle(c);
+    const inner = c.clientWidth - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight);
+    return { inner, panels: [...document.querySelectorAll('#content .panel')].map(e => e.getBoundingClientRect().width) };
+  });
+  eq(w.panels.length, 2, 'two panels');
+  w.panels.forEach((pw, i) => assert(Math.abs(pw - w.inner) < 2, `panel ${i} width ${pw} != ${w.inner}`));
+  // the admin cannot delete himself: no Delete button in his row
+  const adminRow = await p.evaluate(() => [...document.querySelectorAll('tbody tr')].find(r => r.cells[0].textContent.trim() === 'admin').querySelector('[data-del]'));
+  eq(adminRow, null, 'no delete for own account');
+  // create
+  await p.type('#uForm input[name=username]', 'bob');
+  await p.type('#uForm input[name=password]', 'bobpass1');
+  await click(p, '#uForm button');
+  await waitFor(p, () => [...document.querySelectorAll('tbody td b')].some(b => b.textContent === 'bob'));
+  eq((await apiLogin('bob', 'bobpass1')).startsWith('session='), true, 'bob can sign in');
+  // duplicate name is refused
+  await p.type('#uForm input[name=username]', 'bob');
+  await p.type('#uForm input[name=password]', 'whatever1');
+  await click(p, '#uForm button'); await sleep(500);
+  assert((await toasts(p)).some(t => t.includes('already exists')), 'duplicate refused');
+  // reset password (prompt)
+  await p.evaluate(() => { window.prompt = () => 'bobnew22'; });
+  const bobId = await p.evaluate(() => [...document.querySelectorAll('[data-del]')].find(b => b.dataset.name === 'bob').dataset.del);
+  await click(p, `[data-pw="${bobId}"]`); await sleep(600);
+  assert((await toasts(p)).some(t => t === 'Password changed'), 'reset toast');
+  eq((await apiLogin('bob', 'bobnew22')).startsWith('session='), true, 'new password works');
+  // delete (confirm auto-accepted)
+  await click(p, `[data-del="${bobId}"]`);
+  await waitFor(p, () => ![...document.querySelectorAll('tbody td b')].some(b => b.textContent === 'bob'));
+  const r = await fetch(URL + 'api/login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username: 'bob', password: 'bobnew22' }) });
+  eq(r.status, 401, 'deleted user cannot sign in');
+  await p.close();
+});
+
+test('password change dialog: validation and success', async () => {
+  const admin = await apiLogin('admin', 'admin');
+  await api(admin, '/users', { body: { username: 'pat', password: 'patpass1' } });
+  const p = await newPage();
+  await login(p, 'pat', 'patpass1');
+  await click(p, '#nav a[data-v="settings"]');
+  await click(p, '#pwBtn');
+  await p.waitForSelector('#pwForm');
+  assert(await visible(p, '#modal'), 'opens as a modal dialog');
+  const fill = async (cur, n, c) => {
+    for (const [name, v] of [['current', cur], ['new', n], ['confirm', c]]) {
+      await p.$eval(`#pwForm input[name=${name}]`, (e, v) => { e.value = v; }, v);
+    }
+    await p.$eval('#pwForm', f => f.requestSubmit()); await sleep(500);
+  };
+  await fill('patpass1', 'newpass1', 'different');
+  eq(await text(p, '#pwErr'), 'Passwords do not match', 'mismatch');
+  await fill('wrong', 'newpass1', 'newpass1');
+  eq(await text(p, '#pwErr'), 'Current password is incorrect', 'wrong current');
+  await fill('patpass1', 'newpass1', 'newpass1');
+  assert(!(await visible(p, '#modal')), 'dialog closed');
+  assert((await toasts(p)).includes('Password updated'), 'toast');
+  eq((await apiLogin('pat', 'newpass1')).startsWith('session='), true, 'new password works');
+  await p.close();
+});
+
+test('albums in the UI: create, open, rename, export ZIP, delete keeps photos', async () => {
+  const p = await newPage();
+  await login(p, 'alice', 'alice123');
+  const total = (await pageApi(p, '/photos')).total;
+  await click(p, '#nav a[data-v="albums"]');
+  await p.waitForSelector('#newAlbum');
+  await click(p, '#newAlbum');
+  await p.waitForSelector('#aForm');
+  await p.type('#aForm input[name=name]', 'Holidays');
+  await p.type('#aForm textarea[name=description]', 'Summer trip');
+  await p.$eval('#aForm', f => f.requestSubmit());
+  await waitFor(p, () => [...document.querySelectorAll('.album b')].some(b => b.textContent === 'Holidays'));
+  const id = (await pageApi(p, '/albums')).find(a => a.name === 'Holidays').id;
+  await pageApi(p, '/photos/album', { body: { ids: (await pageApi(p, '/photos')).photos.slice(0, 2).map(x => x.id), album_id: id } });
+  await click(p, '#nav a[data-v="albums"]'); await sleep(600);
+  // ZIP button on the album card
+  const href = await p.evaluate(id => document.querySelector(`a[href="/api/export?album=${id}"]`)?.getAttribute('href'), id);
+  eq(href, `/api/export?album=${id}`, 'ZIP button');
+  const zip = await p.evaluate(h => fetch(h).then(r => [r.status, r.headers.get('content-type'), r.headers.get('content-disposition')]), href);
+  eq(zip.slice(0, 2), [200, 'application/zip'], 'zip response');
+  assert(zip[2].includes('Holidays.zip'), 'zip named after the album');
+  // open the album
+  await p.evaluate(id => { const i = [...document.querySelectorAll('.album')].findIndex(a => a.querySelector('b').textContent === 'Holidays'); document.querySelectorAll('.album')[i].click(); }, id);
+  await p.waitForSelector('#editAlbum');
+  eq(await text(p, '.head h1'), 'Holidays', 'album title');
+  eq(await cards(p), 2, 'album photos');
+  // rename
+  await click(p, '#editAlbum');
+  await p.waitForSelector('#aForm');
+  await p.$eval('#aForm input[name=name]', e => { e.value = 'Holidays 2026'; });
+  await p.$eval('#aForm', f => f.requestSubmit());
+  await waitFor(p, () => document.querySelector('.head h1').textContent === 'Holidays 2026');
+  // delete (confirm auto-accepted) -> back to albums, photos still there
+  await click(p, '#delAlbum');
+  await waitFor(p, () => document.querySelector('.head h1').textContent === 'Albums');
+  assert(!(await pageApi(p, '/albums')).some(a => a.id === id), 'album gone');
+  eq((await pageApi(p, '/photos')).total, total, 'photos kept');
+  await p.close();
+});
+
+test('search filters the grid and shows an empty state', async () => {
+  const p = await newPage();
+  await login(p, 'alice', 'alice123');
+  await p.waitForSelector('.card');
+  const title = await p.evaluate(() => S.photos[0].title);
+  await p.type('#search', title);
+  await waitFor(p, t => S.q === t && !S.loading, title);
+  await sleep(300);
+  eq(await cards(p), 1, 'one match');
+  assert((await text(p, '.head p')).includes('Results for'), 'results subtitle');
+  await p.$eval('#search', e => { e.value = 'zzz-nothing-matches'; e.dispatchEvent(new Event('input')); });
+  await waitFor(p, () => document.querySelector('.empty h3')?.textContent === 'Nothing found');
+  // "/" focuses the search box
+  await p.$eval('#search', e => e.blur());
+  await p.keyboard.press('/');
+  eq(await p.evaluate(() => document.activeElement.id), 'search', 'slash focuses search');
+  await p.close();
+});
+
+test('favorites: heart on a card, Favorites view, unfavorite', async () => {
+  const p = await newPage();
+  await login(p, 'alice', 'alice123');
+  await p.waitForSelector('.card');
+  for (const x of (await pageApi(p, '/photos?favorite=true')).photos) await pageApi(p, '/photos/' + x.id, { method: 'PATCH', body: { favorite: false } });
+  await p.goto(URL); await p.waitForSelector('.card');
+  const id = await p.evaluate(() => S.photos[0].id);
+  await click(p, '[data-fav="0"]'); await sleep(500);
+  assert(await p.$eval('[data-fav="0"]', e => e.classList.contains('on')), 'heart on');
+  await click(p, '#nav a[data-v="favorites"]');
+  await waitFor(p, () => S.view === 'favorites' && !S.loading);
+  eq(await p.evaluate(() => S.photos.map(x => x.id)), [id], 'only the favorite');
+  await click(p, '[data-fav="0"]'); await sleep(500);
+  eq((await pageApi(p, '/photos?favorite=true')).total, 0, 'unfavorited');
+  await p.close();
+});
+
+test('numbered pages: pager and page switching', async () => {
+  const p = await newPage();
+  await login(p, 'alice', 'alice123');
+  const st = await pageApi(p, '/me/settings');
+  await pageApi(p, '/me/settings', { method: 'PUT', body: { ...st, page_size: 2, paging: 'pages' } });
+  await p.goto(URL); await p.waitForSelector('#pager [data-pg]');
+  const total = (await pageApi(p, '/photos')).total;
+  eq(await cards(p), 2, 'two per page');
+  const first = await p.evaluate(() => S.photos.map(x => x.id));
+  const pages = await p.$$eval('#pager [data-pg]', b => b.map(x => x.textContent));
+  assert(pages.includes('2') && pages.includes('Next ›'), 'pager buttons: ' + pages);
+  await click(p, '#pager [data-pg="1"]');
+  await waitFor(p, () => S.curPage === 1 && !S.loading);
+  const second = await p.evaluate(() => S.photos.map(x => x.id));
+  assert(second.every(x => !first.includes(x)), 'different photos on page 2');
+  assert(await p.$eval('#pager .cur', b => b.textContent === '2'), 'current page highlighted');
+  assert((await text(p, '.head p')).includes(`${total} photos`), 'total shown');
+  await pageApi(p, '/me/settings', { method: 'PUT', body: st });
+  await p.close();
+});
+
+test('export ZIP of the current view', async () => {
+  const p = await newPage();
+  await login(p, 'alice', 'alice123');
+  await p.waitForSelector('#expBtn');
+  const r = await p.evaluate(() => fetch('/api/export?' + listParams()).then(async r => [r.status, r.headers.get('content-type'), (await r.arrayBuffer()).byteLength]));
+  eq(r.slice(0, 2), [200, 'application/zip'], 'zip');
+  assert(r[2] > 1000, 'zip has content');
+  await p.close();
+});
+
+test('theme toggle persists after reload', async () => {
+  const p = await newPage();
+  await login(p, 'alice', 'alice123');
+  const before = await p.evaluate(() => document.documentElement.dataset.theme);
+  await click(p, '#themeBtn');
+  const after = await p.evaluate(() => document.documentElement.dataset.theme);
+  assert(before !== after, 'theme switched');
+  await p.reload(); await sleep(800);
+  eq(await p.evaluate(() => document.documentElement.dataset.theme), after, 'kept after reload');
+  await p.close();
+});
+
+test('mobile: menu button opens the sidebar', async () => {
+  const p = await newPage();
+  await p.setViewport({ width: 390, height: 844, isMobile: true, hasTouch: true });
+  await login(p, 'alice', 'alice123');
+  assert(await visible(p, '#menuBtn'), 'menu button visible');
+  const x0 = await p.$eval('.sidebar', e => e.getBoundingClientRect().right);
+  assert(x0 <= 0, 'sidebar hidden off-screen');
+  await click(p, '#menuBtn'); await sleep(400);
+  assert(await p.$eval('.sidebar', e => e.getBoundingClientRect().left) >= 0, 'sidebar slid in');
+  await click(p, '#nav a[data-v="albums"]'); await sleep(400);
+  assert(!(await p.$eval('.sidebar', e => e.classList.contains('open'))), 'closes after navigation');
+  await p.close();
+});
+
+test('logout returns to the sign-in screen and ends the session', async () => {
+  const p = await newPage();
+  await login(p, 'alice', 'alice123');
+  await click(p, '#logoutBtn');
+  await waitFor(p, () => !document.querySelector('#login').classList.contains('hidden'));
+  eq(await p.evaluate(() => fetch('/api/me').then(r => r.status)), 401, 'session ended');
+  await p.close();
+});
+
+test('regression: a selection does not survive a new search (no hidden deletes)', async () => {
+  const p = await newPage();
+  await login(p, 'alice', 'alice123');
+  await p.waitForSelector('.card');
+  await click(p, '#selBtn');
+  await click(p, '.card[data-i="0"]'); await click(p, '.card[data-i="1"]');
+  eq(await p.evaluate(() => S.sel.size), 2, 'two selected');
+  await p.type('#search', 'e');
+  await waitFor(p, () => S.q === 'e' && !S.loading); await sleep(200);
+  eq(await p.evaluate(() => S.sel.size), 0, 'selection cleared');
+  assert(!(await visible(p, '#selbar')), 'selection bar hidden');
+  eq(await text(p, '#selBtn'), '☑ Select', 'button back to Select');
+  await p.close();
+});
+
+test('regression: slow search results never overwrite newer ones', async () => {
+  const p = await newPage();
+  await login(p, 'alice', 'alice123');
+  await p.waitForSelector('.card');
+  const titles = await p.evaluate(() => S.photos.map(x => x.title));
+  const [first, second] = [titles[0], titles[1]];
+  // the response for the FIRST query is delayed by 2 s
+  await p.setRequestInterception(true);
+  p.on('request', r => {
+    if (r.url().includes('/api/photos?') && r.url().includes('q=' + encodeURIComponent(first))) setTimeout(() => r.continue().catch(() => {}), 2000);
+    else r.continue().catch(() => {});
+  });
+  await p.$eval('#search', (e, v) => { e.value = v; e.dispatchEvent(new Event('input')); }, first);
+  await sleep(500);   // debounce fired, slow request in flight
+  await p.$eval('#search', (e, v) => { e.value = v; e.dispatchEvent(new Event('input')); }, second);
+  await sleep(3000);  // both answers are back by now
+  eq(await p.evaluate(() => S.photos.map(x => x.title)), [second], 'list shows the newest query');
+  eq(await p.evaluate(() => S.loading), false, 'not stuck in loading');
+  await p.close();
+});
+
+test('regression: fast viewer navigation does not refetch albums per photo', async () => {
+  const p = await newPage();
+  await login(p, 'alice', 'alice123');
+  await p.waitForSelector('.card');
+  let albumCalls = 0;
+  p.on('request', r => { if (r.url().endsWith('/api/albums')) albumCalls++; });
+  await click(p, '.card[data-i="0"]');
+  for (let i = 0; i < 5; i++) { await p.keyboard.press('ArrowRight'); await sleep(80); }
+  await sleep(800);
+  assert(albumCalls <= 1, 'album list requests: ' + albumCalls);
+  // the details panel belongs to the photo that is shown
+  eq(await p.evaluate(() => document.querySelector('#iForm input[name=title]').value), await p.evaluate(() => S.photos[S.idx].title), 'panel matches photo');
+  await p.close();
+});
+
+test('regression: Esc in a viewer text field leaves the field, not the viewer', async () => {
+  const p = await newPage();
+  await login(p, 'alice', 'alice123');
+  await p.waitForSelector('.card');
+  await click(p, '.card[data-i="0"]');
+  await p.waitForSelector('#iForm textarea');
+  await p.focus('#iForm textarea');
+  await p.keyboard.type('unsaved note');
+  await p.keyboard.press('Escape');
+  assert(await visible(p, '#lightbox'), 'viewer still open');
+  eq(await p.$eval('#iForm textarea', e => e.value), 'unsaved note', 'text kept');
+  await p.keyboard.press('Escape');
+  assert(!(await visible(p, '#lightbox')), 'second Esc closes the viewer');
+  await p.close();
+});
+
+test('regression: album with a non-ASCII name exports as ZIP', async () => {
+  const p = await newPage();
+  await login(p, 'alice', 'alice123');
+  const id = (await pageApi(p, '/albums', { body: { name: 'Été – Ürlaub' } })).id;
+  await pageApi(p, '/photos/album', { body: { ids: [(await pageApi(p, '/photos')).photos[0].id], album_id: id } });
+  const r = await p.evaluate(id => fetch('/api/export?album=' + id).then(r => [r.status, r.headers.get('content-disposition')]), id);
+  eq(r[0], 200, 'status');
+  assert(r[1].includes("filename*=UTF-8''%C3%89t%C3%A9"), 'utf-8 file name: ' + r[1]);
+  await pageApi(p, '/albums/' + id, { method: 'DELETE' });
+  await p.close();
+});
+
+test('regression: slideshow counter is right on numbered pages', async () => {
+  const p = await newPage();
+  await login(p, 'alice', 'alice123');
+  const st = await pageApi(p, '/me/settings');
+  await pageApi(p, '/me/settings', { method: 'PUT', body: { ...st, page_size: 2, paging: 'pages', slideshow_interval: 60 } });
+  await p.goto(URL); await p.waitForSelector('#pager [data-pg="1"]');
+  await click(p, '#pager [data-pg="1"]');
+  await waitFor(p, () => S.curPage === 1 && !S.loading);
+  await click(p, '.card[data-i="0"]');
+  await p.waitForSelector('#iPlay');
+  await click(p, '#iPlay');
+  await waitFor(p, () => document.querySelector('#ssInfo').textContent.length > 0);
+  assert((await text(p, '#ssInfo')).startsWith('3 /'), 'first photo of page 2 is #3: ' + (await text(p, '#ssInfo')));
+  await p.keyboard.press('Escape');
+  await pageApi(p, '/me/settings', { method: 'PUT', body: st });
+  await p.close();
+});
+
+test('statistics show the photo directory from the server', async () => {
+  const p = await newPage();
+  await login(p, 'admin', 'admin');
+  await click(p, '#nav a[data-v="statistics"]');
+  await p.waitForSelector('.tiles');
+  const path = (await pageApi(p, '/admin/stats')).disk.path;
+  assert((await p.$$eval('.panel h3', h => h.map(x => x.textContent))).includes(`Disk (${path})`), 'disk title uses server path');
+  await p.close();
+});
+
+test('rotation: preview only, dropped when leaving, stored on Save changes', async () => {
+  const p = await newPage();
+  await login(p, 'alice', 'alice123');
+  await p.waitForSelector('.card');
+  const ph = await p.evaluate(() => S.photos[0]);
+  await click(p, '.card[data-i="0"]');
+  await p.waitForSelector('#rotR');
+  // small buttons next to the dimensions
+  eq(await p.$eval('#rotR', b => b.closest('dd').previousElementSibling.textContent), 'Dimensions', 'placed in the details');
+  // preview: turned on screen, nothing saved
+  await click(p, '#rotR');
+  eq(await p.$eval('#lbRot', e => e.style.rotate), '90deg', 'preview rotated');
+  assert((await text(p, '#rotNote')).includes('not saved'), 'unsaved note');
+  eq((await pageApi(p, '/photos/' + ph.id)).rotation, 0, 'not stored yet');
+  // keyboard: R right, Shift+R left
+  await p.keyboard.press('r');
+  eq(await p.$eval('#lbRot', e => e.style.rotate), '180deg', 'R rotates right');
+  await p.keyboard.down('Shift'); await p.keyboard.press('R'); await p.keyboard.up('Shift');
+  eq(await p.$eval('#lbRot', e => e.style.rotate), '90deg', 'Shift+R rotates left');
+  // leaving the photo drops the preview
+  await p.keyboard.press('ArrowRight'); await sleep(300);
+  await p.keyboard.press('ArrowLeft'); await sleep(300);
+  eq(await p.$eval('#lbRot', e => e.style.rotate), '0deg', 'preview dropped');
+  eq((await pageApi(p, '/photos/' + ph.id)).rotation, 0, 'still not stored');
+  // album choice is also only stored on Save
+  const alb = (await pageApi(p, '/albums', { body: { name: 'RotAlb' } })).id;
+  await p.evaluate(() => { S.albumsAt = 0; renderInfo(); }); await sleep(500);
+  await p.select('#iForm select[name=album_id]', String(alb));
+  eq((await pageApi(p, '/photos/' + ph.id)).album_id, ph.album_id, 'album not stored before Save');
+  // rotate + Save changes stores both
+  await click(p, '#rotL');
+  await p.$eval('#iForm', f => f.requestSubmit());
+  await waitFor(p, id => S.photos.find(x => x.id === id).rotation === 270, ph.id);
+  const saved = await pageApi(p, '/photos/' + ph.id);
+  eq([saved.rotation, saved.album_id], [270, alb], 'rotation and album saved together');
+  eq([saved.width, saved.height], [ph.height, ph.width], 'width/height swapped');
+  eq(await p.$eval('#lbRot', e => e.style.rotate), '270deg', 'saved rotation shown (by CSS)');
+  assert(!(await text(p, '#rotNote')), 'no "not saved" note any more');
+  eq(await p.$eval('.card[data-i="0"] img', i => i.style.rotate), '270deg', 'grid thumbnail turned');
+  assert(await p.$eval('.card[data-i="0"] img', i => !i.src.includes('?')), 'same file URL as before (served unchanged)');
+  // on screen the photo is really turned (landscape test image -> portrait footprint)
+  const r = await p.$eval('#lbImg', i => { const b = i.getBoundingClientRect(); return [b.width, b.height]; });
+  eq(r[0] < r[1], ph.width > ph.height, 'orientation on screen');
+  await pageApi(p, '/photos/' + ph.id, { method: 'PATCH', body: { rotation: 0, album_id: ph.album_id || 0 } });
+  await p.close();
+});
+
+test('rotation: a turned photo stays centred (equal bands top/bottom and left/right)', async () => {
+  const p = await newPage();
+  await login(p, 'alice', 'alice123');
+  // a portrait photo: taller than the stage once its width limit is swapped for the preview
+  await uploadGenerated(p, 1, { prefix: 'portrait' });
+  await p.evaluate(async () => {
+    const c = document.createElement('canvas'); c.width = 600; c.height = 1100;
+    const g = c.getContext('2d'); g.fillStyle = '#c33'; g.fillRect(0, 0, 600, 1100); g.fillStyle = '#fff'; g.fillRect(100, 100, 50, 900);
+    const blob = await new Promise(r => c.toBlob(r, 'image/png'));
+    await uploadModal(); await uploadFiles([new File([blob], 'tall.png', { type: 'image/png' })]);
+  });
+  await p.goto(URL); await p.waitForSelector('.card');
+  const i = await p.evaluate(() => S.photos.findIndex(x => x.original_name === 'tall.png'));
+  await click(p, `.card[data-i="${i}"]`);
+  await waitFor(p, () => document.querySelector('#lbImg').src.includes('/file') && document.querySelector('#lbImg').complete);
+  const gaps = () => p.evaluate(() => {
+    const s = document.querySelector('.lb-stage').getBoundingClientRect(), r = document.querySelector('#lbImg').getBoundingClientRect();
+    return { top: r.top - s.top, bottom: s.bottom - r.bottom, left: r.left - s.left, right: s.right - r.right, w: r.width, h: r.height };
+  });
+  const centred = (g, label) => {
+    assert(Math.abs(g.top - g.bottom) <= 2, `${label}: top ${g.top} vs bottom ${g.bottom}`);
+    assert(Math.abs(g.left - g.right) <= 2, `${label}: left ${g.left} vs right ${g.right}`);
+    assert(g.top >= -1 && g.left >= -1, `${label}: fits inside the stage`);
+  };
+  let g = await gaps(); centred(g, 'portrait'); assert(g.h > g.w, 'portrait shape');
+  for (const turns of [1, 2, 3]) {
+    await p.keyboard.press('r'); await sleep(450);
+    g = await gaps(); centred(g, `preview ${turns * 90}°`);
+    eq(g.w > g.h, turns % 2 === 1, `shape after ${turns * 90}°`);
+  }
+  await p.keyboard.press('r'); await sleep(450);   // back to 0
+  await p.keyboard.press('r'); await sleep(450);   // 90 again, then save
+  await p.$eval('#iForm', f => f.requestSubmit());
+  await waitFor(p, () => S.photos[S.idx].rotation === 90 && document.querySelector('#lbImg').complete);
+  await sleep(300);
+  g = await gaps(); centred(g, 'saved 90°'); assert(g.w > g.h, 'landscape after save');
+  // zoom still anchors on the point under the cursor
+  const box = await (await p.$('#lbImg')).boundingBox();
+  const pt = { x: box.x + box.width * 0.3, y: box.y + box.height * 0.4 };
+  const rel = await p.evaluate(pt => { const r = document.querySelector('#lbImg').getBoundingClientRect(); return [(pt.x - r.left) / r.width, (pt.y - r.top) / r.height]; }, pt);
+  await p.mouse.move(pt.x, pt.y);
+  for (let k = 0; k < 3; k++) { await p.mouse.wheel({ deltaY: -100 }); await sleep(60); }
+  const after = await p.evaluate(pt => { const r = document.querySelector('#lbImg').getBoundingClientRect(); return [(pt.x - r.left) / r.width, (pt.y - r.top) / r.height]; }, pt);
+  assert(Math.abs(after[0] - rel[0]) < 0.02 && Math.abs(after[1] - rel[1]) < 0.02, `zoom anchor moved: ${rel} -> ${after}`);
+  await pageApi(p, '/photos/' + (await p.evaluate(() => S.photos[S.idx].id)), { method: 'PATCH', body: { rotation: 0 } });
+  await p.close();
+});
+
+test('browsing is instant: no size jump from thumbnail to photo, no turning animation', async () => {
+  const p = await newPage();
+  await login(p, 'alice', 'alice123');
+  await p.waitForSelector('.card');
+  // one rotated photo in the middle of the list
+  const target = await p.evaluate(() => S.photos[1]);
+  await pageApi(p, '/photos/' + target.id, { method: 'PATCH', body: { rotation: 90 } });
+  await p.goto(URL); await p.waitForSelector('.card');
+  // slow down full-size images so the thumbnail placeholder is visible for a while
+  await p.setRequestInterception(true);
+  p.on('request', r => { if (/\/api\/photos\/\d+\/file$/.test(r.url())) setTimeout(() => r.continue().catch(() => {}), 700); else r.continue().catch(() => {}); });
+  await click(p, '.card[data-i="0"]');
+  await waitFor(p, () => document.querySelector('#lbImg').src.includes('/file') && document.querySelector('#lbImg').complete, null, 10000);
+  const size = () => p.$eval('#lbImg', i => { const b = i.getBoundingClientRect(); return [Math.round(b.width), Math.round(b.height), i.src.includes('/thumb') ? 'thumb' : 'file']; });
+  await p.keyboard.press('ArrowRight');
+  const first = await size();
+  await waitFor(p, () => document.querySelector('#lbImg').src.includes('/file') && document.querySelector('#lbImg').complete, null, 10000);
+  const last = await size();
+  assert(Math.abs(first[0] - last[0]) <= 1 && Math.abs(first[1] - last[1]) <= 1, `size jump ${first} -> ${last}`);
+  // the rotated photo is shown turned immediately, without an animation
+  eq(await p.$eval('#lbRot', e => [e.style.rotate, e.classList.contains('spin')]), ['90deg', false], 'turned at once, no spin');
+  eq(last[0] < last[1], target.width > target.height, 'footprint turned');
+  // the neighbour was preloaded: going back shows the full photo straight away
+  await p.keyboard.press('ArrowLeft');
+  assert((await size())[2] === 'file', 'previous photo comes from the preload, not the thumbnail');
+  await p.setRequestInterception(false);
+  await pageApi(p, '/photos/' + target.id, { method: 'PATCH', body: { rotation: 0 } });
+  await p.close();
+});
+
+test('rotated photo in the grid and in the slideshow', async () => {
+  const p = await newPage();
+  await login(p, 'alice', 'alice123');
+  await p.waitForSelector('.card');
+  const ph = await p.evaluate(() => S.photos[0]);
+  const turned = ((ph.rotation || 0) + 90) % 360;   // one quarter turn from wherever it is now
+  await pageApi(p, '/photos/' + ph.id, { method: 'PATCH', body: { rotation: turned } });
+  const st = await pageApi(p, '/me/settings');
+  await pageApi(p, '/me/settings', { method: 'PUT', body: { ...st, slideshow_effect: 'slide', slideshow_interval: 60 } });
+  await p.goto(URL); await p.waitForSelector('.card .rimg');
+  // grid: the card has the turned shape and the image fills it
+  const g = await p.$eval('.card[data-i="0"]', c => { const b = c.querySelector('.rimg').getBoundingClientRect(), i = c.querySelector('img').getBoundingClientRect(); return [b.width, b.height, i.width, i.height]; });
+  assert(Math.abs(g[0] - g[2]) <= 2 && Math.abs(g[1] - g[3]) <= 2, 'image fills the turned card: ' + g);
+  eq(g[0] < g[1], ph.width > ph.height, 'card shape turned');
+  // slideshow: inner image turned, footprint inside the window
+  await click(p, '.card[data-i="0"]'); await p.waitForSelector('#iPlay'); await click(p, '#iPlay');
+  await waitFor(p, () => document.querySelector('.ss-img.show img')?.complete && document.querySelector('.ss-img.show img').naturalWidth > 0);
+  await sleep(1200);   // let the slide-in animation finish
+  const ss = await p.$eval('.ss-img.show img', i => { const b = i.getBoundingClientRect(); return [i.style.rotate, Math.round(b.left), Math.round(b.top), Math.round(b.width), Math.round(b.height)]; });
+  eq(ss[0], turned ? turned + 'deg' : '', 'slideshow image turned');
+  eq([ss[1], ss[2], ss[3], ss[4]], [0, 0, 1440, 900], 'turned box covers exactly the window');
+  await p.keyboard.press('Escape');
+  await pageApi(p, '/photos/' + ph.id, { method: 'PATCH', body: { rotation: ph.rotation || 0 } });
   await pageApi(p, '/me/settings', { method: 'PUT', body: st });
   await p.close();
 });

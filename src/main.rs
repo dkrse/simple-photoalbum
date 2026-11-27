@@ -24,6 +24,24 @@ use tower_http::services::{ServeDir, ServeFile};
 struct AppState {
     db: PgPool,
     dir: PathBuf,
+    /// limits how many images are decoded / resized at the same time (memory + CPU)
+    img_sem: std::sync::Arc<tokio::sync::Semaphore>,
+    /// striped locks by content hash: an upload and a delete of the same picture never interleave
+    hash_locks: std::sync::Arc<Vec<tokio::sync::Mutex<()>>>,
+}
+
+impl AppState {
+    fn new(db: PgPool, dir: PathBuf) -> Self {
+        let n = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2).clamp(1, 8);
+        let hash_locks = std::sync::Arc::new((0..256).map(|_| tokio::sync::Mutex::new(())).collect());
+        AppState { db, dir, img_sem: std::sync::Arc::new(tokio::sync::Semaphore::new(n)), hash_locks }
+    }
+
+    /// Lock for one content hash (256 stripes, chosen by the first byte of the hash).
+    async fn lock_hash(&self, hash: &str) -> tokio::sync::MutexGuard<'_, ()> {
+        let i = usize::from_str_radix(hash.get(..2).unwrap_or("00"), 16).unwrap_or(0);
+        self.hash_locks[i].lock().await
+    }
 }
 
 // ---------- errors ----------
@@ -148,7 +166,7 @@ struct ChangePw {
     current: String,
     new: String,
 }
-async fn change_my_password(State(st): State<AppState>, user: User, Json(b): Json<ChangePw>) -> R<Json<Value>> {
+async fn change_my_password(State(st): State<AppState>, user: User, jar: CookieJar, Json(b): Json<ChangePw>) -> R<Json<Value>> {
     let (h,): (String,) = sqlx::query_as("SELECT password_hash FROM users WHERE id = $1")
         .bind(user.id)
         .fetch_one(&st.db)
@@ -162,6 +180,9 @@ async fn change_my_password(State(st): State<AppState>, user: User, Json(b): Jso
         .bind(user.id)
         .execute(&st.db)
         .await?;
+    // sign out everywhere else (e.g. a stolen or forgotten session), keep this one
+    let current = jar.get("session").map(|c| c.value().to_string()).unwrap_or_default();
+    sqlx::query("DELETE FROM sessions WHERE user_id = $1 AND token <> $2").bind(user.id).bind(current).execute(&st.db).await?;
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -277,12 +298,14 @@ struct Photo {
     camera_model: Option<String>,
     favorite: bool,
     uploaded_at: DateTime<Utc>,
+    /// extra clockwise rotation chosen by the user (0/90/180/270)
+    rotation: i16,
 }
 
 const PHOTO_FROM: &str = " FROM photos p JOIN users u ON u.id = p.owner_id LEFT JOIN albums a ON a.id = p.album_id WHERE TRUE";
 const PHOTO_SELECT: &str = "SELECT p.id, p.owner_id, u.username AS owner, p.album_id, a.name AS album_name, p.sha256,
     p.original_name, p.ext, p.mime, p.size_bytes, p.width, p.height, p.title, p.description, p.tags, p.taken_at,
-    p.camera_make, p.camera_model, p.favorite, p.uploaded_at
+    p.camera_make, p.camera_model, p.favorite, p.uploaded_at, p.rotation
     FROM photos p JOIN users u ON u.id = p.owner_id LEFT JOIN albums a ON a.id = p.album_id WHERE TRUE";
 
 const SORTS: &[&str] = &["added", "oldest", "taken", "taken_asc", "name", "size", "random"];
@@ -320,7 +343,7 @@ fn push_filters(qb: &mut QueryBuilder<'_, sqlx::Postgres>, user: &User, q: &List
             qb.push(
                 " AND concat_ws(' ', p.title, p.description, p.original_name, p.camera_make, p.camera_model,
                   array_to_string(p.tags, ' '), u.username, a.name, to_char(p.taken_at, 'YYYY-MM-DD'), p.mime,
-                  p.exif::text) ILIKE ",
+                  (SELECT string_agg(value, ' ') FROM jsonb_each_text(p.exif))) ILIKE ",
             )
             .push_bind(pat);
         }
@@ -346,7 +369,7 @@ fn push_order(qb: &mut QueryBuilder<'_, sqlx::Postgres>, q: &ListQ, default_sort
 async fn list_photos(State(st): State<AppState>, user: User, Query(q): Query<ListQ>) -> R<Json<Value>> {
     let s = load_settings(&st, user.id).await?;
     let size = q.page_size.unwrap_or(s.page_size as i64).clamp(1, 500);
-    let page = q.page.unwrap_or(0).max(0);
+    let page = q.page.unwrap_or(0).clamp(0, 1_000_000);
 
     let mut cq = QueryBuilder::new(format!("SELECT count(*){PHOTO_FROM}"));
     push_filters(&mut cq, &user, &q);
@@ -524,8 +547,13 @@ async fn export_zip(State(st): State<AppState>, user: User, Query(q): Query<List
                 let p = std::path::Path::new(&name);
                 let stem = p.with_extension("").to_string_lossy().to_string();
                 let ext = p.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
-                name = format!("{stem} ({id}){ext}");
-                used.insert(name.clone());
+                // "name (id).ext", then "name (id-2).ext", ... until it is not taken
+                let mut n = 1;
+                loop {
+                    let cand = if n == 1 { format!("{stem} ({id}){ext}") } else { format!("{stem} ({id}-{n}){ext}") };
+                    if used.insert(cand.clone()) { name = cand; break; }
+                    n += 1;
+                }
             }
             let Ok(mut f) = std::fs::File::open(dir.join(&stored)) else { continue };
             zw.start_file(name, opts)?;
@@ -534,7 +562,8 @@ async fn export_zip(State(st): State<AppState>, user: User, Query(q): Query<List
         zw.finish()?;
         Ok(())
     })
-    .await?;
+    .await
+    .unwrap_or_else(|e| Err(anyhow::anyhow!("zip worker failed: {e}")));
     if let Err(e) = res {
         let _ = tokio::fs::remove_file(&tmp).await;
         return Err(e.into());
@@ -543,11 +572,11 @@ async fn export_zip(State(st): State<AppState>, user: User, Query(q): Query<List
     let len = file.metadata().await?.len();
     let _ = tokio::fs::remove_file(&tmp).await; // unlinked; open handle keeps data readable
     let body = axum::body::Body::from_stream(tokio_util::io::ReaderStream::new(file));
-    let disp = format!("attachment; filename=\"{}.zip\"", zip_name.replace('"', ""));
+    let disp = content_disposition(&format!("{zip_name}.zip"));
     Ok((
         [
-            (header::CONTENT_TYPE, "application/zip".to_string()),
-            (header::CONTENT_LENGTH, len.to_string()),
+            (header::CONTENT_TYPE, axum::http::HeaderValue::from_static("application/zip")),
+            (header::CONTENT_LENGTH, axum::http::HeaderValue::from(len)),
             (header::CONTENT_DISPOSITION, disp),
         ],
         body,
@@ -576,10 +605,15 @@ struct UpdatePhoto {
     /// 0 = remove from album
     album_id: Option<i32>,
     favorite: Option<bool>,
+    /// absolute rotation 0/90/180/270 (applied when the viewer's form is saved)
+    rotation: Option<i16>,
 }
 
 async fn update_photo(State(st): State<AppState>, user: User, Path(id): Path<i32>, Json(b): Json<UpdatePhoto>) -> R<Json<Photo>> {
     let p = fetch_photo(&st, &user, id).await?;
+    if let Some(r) = b.rotation {
+        apply_rotation(&st, &p, r).await?;
+    }
     let album = match b.album_id {
         None => p.album_id,
         Some(0) => None,
@@ -653,7 +687,14 @@ async fn delete_photos(State(st): State<AppState>, user: User, Json(b): Json<Ids
     Ok(Json(json!({ "deleted": rows.len() })))
 }
 
+/// Deletes the files of a photo whose row is already gone. Runs under the hash lock and only if no
+/// other row (e.g. a re-upload of the same picture that happened meanwhile) still uses that hash.
 async fn remove_files(st: &AppState, stored: &str, hash: &str) {
+    let _guard = st.lock_hash(hash).await;
+    match sqlx::query_as::<_, (i64,)>("SELECT count(*) FROM photos WHERE sha256 = $1").bind(hash).fetch_one(&st.db).await {
+        Ok((0,)) => {}
+        _ => return,   // still in use, or unsure (DB error): keep the files
+    }
     let _ = tokio::fs::remove_file(st.dir.join(stored)).await;
     let _ = tokio::fs::remove_file(thumb_path(&st.dir, hash)).await;
     let _ = tokio::fs::remove_file(preview_path(&st.dir, hash)).await;
@@ -663,8 +704,9 @@ async fn delete_photo(State(st): State<AppState>, user: User, Path(id): Path<i32
     let p = fetch_photo(&st, &user, id).await?;
     let (stored,): (String,) = sqlx::query_as("DELETE FROM photos WHERE id = $1 RETURNING stored_name")
         .bind(id)
-        .fetch_one(&st.db)
-        .await?;
+        .fetch_optional(&st.db)
+        .await?
+        .ok_or_else(not_found)?;   // deleted meanwhile by another request
     remove_files(&st, &stored, &p.sha256).await;
     Ok(Json(json!({ "ok": true })))
 }
@@ -674,40 +716,64 @@ struct FileQ {
     download: Option<u8>,
 }
 
-async fn photo_file(State(st): State<AppState>, user: User, Path(id): Path<i32>, Query(fq): Query<FileQ>) -> R<Response> {
-    let p = fetch_photo(&st, &user, id).await?;
-    let (stored,): (String,) = sqlx::query_as("SELECT stored_name FROM photos WHERE id = $1").bind(id).fetch_one(&st.db).await?;
-    // browsers can't show HEIC: serve the JPEG preview for viewing, the original for download
-    let (path, mime) = if p.mime == "image/heic" && fq.download != Some(1) {
-        (preview_path(&st.dir, &p.sha256), "image/jpeg".to_string())
-    } else {
-        (st.dir.join(&stored), p.mime.clone())
-    };
-    let data = tokio::fs::read(path).await.map_err(|_| not_found())?;
-    let mut resp = (
-        [(header::CONTENT_TYPE, mime), (header::CACHE_CONTROL, "private, max-age=86400".into())],
-        data,
+/// Streams a file from disk. Content never changes for a given photo (files are named by their hash),
+/// so responses carry the hash as ETag and may be cached forever; a matching If-None-Match gets 304.
+async fn send_file(path: &std::path::Path, mime: &str, etag: &str, headers: &axum::http::HeaderMap) -> R<Response> {
+    let etag = format!("\"{etag}\"");
+    if headers.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok()).is_some_and(|v| v.split(',').any(|t| t.trim() == etag)) {
+        return Ok((StatusCode::NOT_MODIFIED, [(header::ETAG, etag)]).into_response());
+    }
+    let file = tokio::fs::File::open(path).await.map_err(|_| not_found())?;
+    let len = file.metadata().await?.len();
+    Ok((
+        [
+            (header::CONTENT_TYPE, mime.to_string()),
+            (header::CONTENT_LENGTH, len.to_string()),
+            (header::CACHE_CONTROL, "private, max-age=31536000, immutable".to_string()),
+            (header::ETAG, etag),
+        ],
+        axum::body::Body::from_stream(tokio_util::io::ReaderStream::with_capacity(file, 64 * 1024)),
     )
-        .into_response();
-    if fq.download == Some(1) {
-        let name: String = download_name(&p.original_name, &p.ext).chars().filter(|c| !c.is_control() && *c != '"' && *c != '\\').collect();
-        if let Ok(v) = format!("attachment; filename=\"{name}\"").parse() {
-            resp.headers_mut().insert(header::CONTENT_DISPOSITION, v);
-        }
+        .into_response())
+}
+
+async fn photo_file(State(st): State<AppState>, user: User, Path(id): Path<i32>, Query(fq): Query<FileQ>, headers: axum::http::HeaderMap) -> R<Response> {
+    let p = fetch_photo(&st, &user, id).await?;
+    let (stored,): (String,) = sqlx::query_as("SELECT stored_name FROM photos WHERE id = $1")
+        .bind(id).fetch_optional(&st.db).await?.ok_or_else(not_found)?;
+    let download = fq.download == Some(1);
+    // browsers can't show HEIC: serve the JPEG preview for viewing, the original for download
+    let (path, mime, tag) = if p.mime == "image/heic" && !download {
+        (preview_path(&st.dir, &p.sha256), "image/jpeg".to_string(), format!("{}-preview", p.sha256))
+    } else {
+        (st.dir.join(&stored), p.mime.clone(), p.sha256.clone())
+    };
+    let mut resp = send_file(&path, &mime, &tag, &headers).await?;
+    if download {
+        resp.headers_mut().insert(header::CONTENT_DISPOSITION, content_disposition(&download_name(&p.original_name, &p.ext)));
     }
     Ok(resp)
 }
 
-async fn photo_thumb(State(st): State<AppState>, user: User, Path(id): Path<i32>) -> R<Response> {
+async fn photo_thumb(State(st): State<AppState>, user: User, Path(id): Path<i32>, headers: axum::http::HeaderMap) -> R<Response> {
     let p = fetch_photo(&st, &user, id).await?;
-    match tokio::fs::read(thumb_path(&st.dir, &p.sha256)).await {
-        Ok(data) => Ok((
-            [(header::CONTENT_TYPE, "image/jpeg"), (header::CACHE_CONTROL, "private, max-age=604800")],
-            data,
-        )
-            .into_response()),
-        Err(_) => photo_file(State(st), user, Path(id), Query(FileQ { download: None })).await,
+    let thumb = thumb_path(&st.dir, &p.sha256);
+    if tokio::fs::try_exists(&thumb).await.unwrap_or(false) {
+        return send_file(&thumb, "image/jpeg", &format!("{}-thumb", p.sha256), &headers).await;
     }
+    photo_file(State(st), user, Path(id), Query(FileQ { download: None }), headers).await
+}
+
+/// `attachment` header that works for any file name: an ASCII fallback plus the UTF-8 name (RFC 6266/5987).
+fn content_disposition(name: &str) -> axum::http::HeaderValue {
+    let clean: String = name.chars().filter(|c| !c.is_control() && *c != '"' && *c != '\\').collect();
+    let ascii: String = clean.chars().map(|c| if c.is_ascii() { c } else { '_' }).collect();
+    let mut enc = String::new();
+    for b in clean.bytes() {
+        if b.is_ascii_alphanumeric() || b"-._~".contains(&b) { enc.push(b as char) } else { enc.push_str(&format!("%{b:02X}")) }
+    }
+    axum::http::HeaderValue::from_str(&format!("attachment; filename=\"{ascii}\"; filename*=UTF-8''{enc}"))
+        .unwrap_or_else(|_| axum::http::HeaderValue::from_static("attachment"))
 }
 
 /// File name for download/export: the original name, with the stored extension added if it has none.
@@ -716,32 +782,52 @@ fn download_name(original: &str, ext: &str) -> String {
     if has_ext || ext.is_empty() { original.to_string() } else { format!("{original}.{ext}") }
 }
 
-/// One-time move of files stored by older versions as `<hash>.<ext>` to plain `<hash>`.
-async fn migrate_storage(db: &PgPool, dir: &std::path::Path) -> anyhow::Result<()> {
-    let rows: Vec<(i32, String, String)> =
-        sqlx::query_as("SELECT id, sha256, stored_name FROM photos WHERE stored_name LIKE '%.%'").fetch_all(db).await?;
-    if !rows.is_empty() {
-        tracing::info!("Renaming {} stored files to extension-less names", rows.len());
+fn apply_orientation(img: image::DynamicImage, orientation: u32) -> image::DynamicImage {
+    match orientation {
+        2 => img.fliph(),
+        3 => img.rotate180(),
+        4 => img.flipv(),
+        5 => img.rotate90().fliph(),
+        6 => img.rotate90(),
+        7 => img.rotate270().fliph(),
+        8 => img.rotate270(),
+        _ => img,
     }
-    for (id, hash, old) in rows {
-        let new = format!("{}/{hash}", &hash[..2]);
-        let (from, to) = (dir.join(&old), dir.join(&new));
-        if from.exists() {
-            tokio::fs::rename(&from, &to).await?;
-        }
-        if to.exists() {
-            sqlx::query("UPDATE photos SET stored_name = $1 WHERE id = $2").bind(&new).bind(id).execute(db).await?;
-        }
+}
+
+#[derive(Deserialize)]
+struct RotateReq {
+    /// clockwise degrees: 90, -90 or 180
+    degrees: i16,
+}
+
+/// Rotate a photo for display (metadata only, see `apply_rotation`).
+async fn rotate_photo(State(st): State<AppState>, user: User, Path(id): Path<i32>, Json(b): Json<RotateReq>) -> R<Json<Photo>> {
+    if ![90, -90, 180, 270].contains(&b.degrees) {
+        return Err(bad("Rotation must be 90, -90 or 180 degrees"));
     }
-    for sub in [".thumbs", ".previews"] {
-        let Ok(mut rd) = tokio::fs::read_dir(dir.join(sub)).await else { continue };
-        while let Some(e) = rd.next_entry().await? {
-            let name = e.file_name().to_string_lossy().to_string();
-            if let Some(stem) = name.strip_suffix(".jpg") {
-                tokio::fs::rename(e.path(), dir.join(sub).join(stem)).await?;
-            }
-        }
+    let p = fetch_photo(&st, &user, id).await?;
+    apply_rotation(&st, &p, (p.rotation + b.degrees).rem_euclid(360)).await?;
+    Ok(Json(fetch_photo(&st, &user, id).await?))
+}
+
+/// Sets the absolute rotation (0/90/180/270). Metadata only: rotation and the displayed width/height
+/// are stored in the database; files are never changed or re-encoded. The browser turns the image
+/// with CSS, so serving a rotated photo costs exactly as much as an unrotated one.
+/// Used by `PATCH` (Save changes) and `POST /rotate`.
+async fn apply_rotation(st: &AppState, p: &Photo, new: i16) -> R<()> {
+    if ![0, 90, 180, 270].contains(&new) {
+        return Err(bad("Rotation must be 0, 90, 180 or 270"));
     }
+    if new == p.rotation {
+        return Ok(());
+    }
+    let id = p.id;
+    // quarter turns swap the displayed width and height
+    let swap = (new - p.rotation).rem_euclid(180) == 90;
+    sqlx::query("UPDATE photos SET rotation = $1, width = CASE WHEN $2 THEN height ELSE width END,
+                 height = CASE WHEN $2 THEN width ELSE height END WHERE id = $3")
+        .bind(new).bind(swap).bind(id).execute(&st.db).await?;
     Ok(())
 }
 
@@ -773,7 +859,7 @@ fn preview_path(dir: &std::path::Path, hash: &str) -> PathBuf {
 
 /// Convert a HEIC/HEIF file to JPEG using libheif's `heif-convert` (orientation is applied by libheif).
 fn heif_to_jpeg(src: &std::path::Path, dst: &std::path::Path) -> Result<(), String> {
-    let work = dst.with_extension("work");
+    let work = dst.with_extension(format!("work-{}", hex::encode(rand::random::<[u8; 6]>())));
     std::fs::create_dir_all(&work).map_err(|e| e.to_string())?;
     let out = work.join("out.jpg");
     let res = std::process::Command::new("heif-convert")
@@ -846,16 +932,7 @@ fn analyze(dir: PathBuf, hash: String, data: Vec<u8>) -> Result<Analyzed, String
         .or_else(|| text(exif::Tag::DateTime))
         .and_then(|s| parse_dt(&s));
 
-    let img = match orientation {
-        2 => img.fliph(),
-        3 => img.rotate180(),
-        4 => img.flipv(),
-        5 => img.rotate90().fliph(),
-        6 => img.rotate90(),
-        7 => img.rotate270().fliph(),
-        8 => img.rotate270(),
-        _ => img,
-    };
+    let img = apply_orientation(img, orientation);
     let thumb = image::DynamicImage::ImageRgb8(img.thumbnail(640, 640).to_rgb8());
     thumb.save_with_format(thumb_path(&dir, &hash), F::Jpeg).map_err(|e| cleanup(e.to_string()))?;
 
@@ -879,6 +956,8 @@ enum Stored {
 
 async fn store_photo(st: &AppState, user: &User, album: Option<i32>, fname: &str, data: Vec<u8>) -> R<Stored> {
     let hash = hex::encode(Sha256::digest(&data));
+    // check-then-write must not interleave with another upload or a delete of the same picture
+    let _guard = st.lock_hash(&hash).await;
     let dup: Option<(String,)> = sqlx::query_as("SELECT u.username FROM photos p JOIN users u ON u.id = p.owner_id WHERE p.sha256 = $1")
         .bind(&hash)
         .fetch_optional(&st.db)
@@ -887,6 +966,7 @@ async fn store_photo(st: &AppState, user: &User, album: Option<i32>, fname: &str
         return Ok(Stored::Duplicate(owner));
     }
     let size = data.len() as i64;
+    let _permit = st.img_sem.acquire().await?;
     let a = tokio::task::spawn_blocking({
         let (dir, hash) = (st.dir.clone(), hash.clone());
         move || analyze(dir, hash, data)
@@ -894,7 +974,7 @@ async fn store_photo(st: &AppState, user: &User, album: Option<i32>, fname: &str
     .await?
     .map_err(|e| bad(&e))?;
     let title = std::path::Path::new(fname).file_stem().and_then(|s| s.to_str()).unwrap_or("").to_string();
-    let r: Option<(i32,)> = sqlx::query_as(
+    let r: Result<Option<(i32,)>, sqlx::Error> = sqlx::query_as(
         "INSERT INTO photos (owner_id, album_id, sha256, original_name, stored_name, mime, size_bytes, width, height,
             title, taken_at, camera_make, camera_model, exif, ext)
          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15) ON CONFLICT (sha256) DO NOTHING RETURNING id",
@@ -915,7 +995,22 @@ async fn store_photo(st: &AppState, user: &User, album: Option<i32>, fname: &str
     .bind(a.exif)
     .bind(&a.ext)
     .fetch_optional(&st.db)
-    .await?;
+    .await;
+    let r = match r {
+        Ok(r) => r,
+        Err(e) => {
+            // no row points at the files we just wrote (we hold the hash lock): remove them
+            let _ = tokio::fs::remove_file(st.dir.join(&a.stored_name)).await;
+            let _ = tokio::fs::remove_file(thumb_path(&st.dir, &hash)).await;
+            let _ = tokio::fs::remove_file(preview_path(&st.dir, &hash)).await;
+            if let sqlx::Error::Database(d) = &e {
+                if d.is_foreign_key_violation() {
+                    return Err(bad("Album was deleted during the upload"));
+                }
+            }
+            return Err(e.into());
+        }
+    };
     Ok(match r {
         Some((id,)) => Stored::New(id),
         None => Stored::Duplicate(String::new()),
@@ -1009,7 +1104,7 @@ async fn admin_stats(State(st): State<AppState>, user: User) -> R<Json<Value>> {
         "totals": { "photos": photos, "bytes": bytes, "favorites": favs, "users": users, "albums": albums,
                     "with_gps": with_gps, "with_exif": with_exif, "tagged": tagged,
                     "avg_bytes": if photos > 0 { bytes / photos } else { 0 } },
-        "disk": disk.map(|(t, f)| json!({ "total": t, "free": f })),
+        "disk": disk.map(|(t, f)| json!({ "total": t, "free": f, "path": std::env::var("PHOTO_HOST_DIR").unwrap_or_else(|_| st.dir.display().to_string()) })),
         "per_user": per_user.into_iter().map(|(n, a, c, b, al, l)| json!({"username": n, "is_admin": a, "photos": c, "bytes": b, "albums": al, "last_upload": l})).collect::<Vec<_>>(),
         "monthly": monthly.into_iter().map(|(m, c, b)| json!({"month": m, "photos": c, "bytes": b})).collect::<Vec<_>>(),
         "formats": formats.into_iter().map(|(m, c, b)| json!({"mime": m, "photos": c, "bytes": b})).collect::<Vec<_>>(),
@@ -1031,6 +1126,7 @@ struct Album {
     created_at: DateTime<Utc>,
     count: i64,
     cover: Option<i32>,
+    cover_rotation: Option<i16>,
 }
 
 async fn check_album_owner(st: &AppState, album: i32, owner: i32) -> R<()> {
@@ -1046,7 +1142,8 @@ async fn list_albums(State(st): State<AppState>, user: User) -> R<Json<Vec<Album
     let rows = sqlx::query_as::<_, Album>(
         "SELECT a.id, a.owner_id, u.username AS owner, a.name, a.description, a.created_at,
             (SELECT count(*) FROM photos p WHERE p.album_id = a.id) AS count,
-            (SELECT p.id FROM photos p WHERE p.album_id = a.id ORDER BY p.uploaded_at DESC LIMIT 1) AS cover
+            (SELECT p.id FROM photos p WHERE p.album_id = a.id ORDER BY p.uploaded_at DESC LIMIT 1) AS cover,
+            (SELECT p.rotation FROM photos p WHERE p.album_id = a.id ORDER BY p.uploaded_at DESC LIMIT 1) AS cover_rotation
          FROM albums a JOIN users u ON u.id = a.owner_id
          WHERE a.owner_id = $1 OR $2 ORDER BY lower(a.name)",
     )
@@ -1111,6 +1208,14 @@ async fn delete_album(State(st): State<AppState>, user: User, Path(id): Path<i32
 }
 
 // ---------- main ----------
+/// Liveness/readiness: the process answers and the database is reachable.
+async fn health(State(st): State<AppState>) -> Response {
+    match sqlx::query("SELECT 1").execute(&st.db).await {
+        Ok(_) => (StatusCode::OK, Json(json!({ "status": "ok" }))).into_response(),
+        Err(e) => (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "status": "db unavailable", "error": e.to_string() }))).into_response(),
+    }
+}
+
 async fn ensure_admin(db: &PgPool, password: &str) -> anyhow::Result<()> {
     let exists: Option<(i32,)> = sqlx::query_as("SELECT id FROM users WHERE username = 'admin'").fetch_optional(db).await?;
     if exists.is_none() {
@@ -1124,13 +1229,16 @@ async fn ensure_admin(db: &PgPool, password: &str) -> anyhow::Result<()> {
 }
 
 fn build_app(st: AppState) -> Router {
+    use tower_http::compression::Predicate;
     let api = Router::new()
+        .route("/health", get(health))
         .route("/login", post(login))
         .route("/logout", post(logout))
         .route("/me", get(me))
         .route("/me/password", post(change_my_password))
         .route("/me/settings", get(get_settings).put(put_settings))
         .route("/photos/:id/exif", get(photo_exif))
+        .route("/photos/:id/rotate", post(rotate_photo))
         .route("/export", get(export_zip))
         .route("/users", get(list_users).post(create_user))
         .route("/users/:id", axum::routing::delete(delete_user))
@@ -1150,12 +1258,49 @@ fn build_app(st: AppState) -> Router {
     Router::new()
         .nest("/api", api)
         .fallback_service(ServeDir::new("static").fallback(ServeFile::new("static/index.html")))
+        .layer(
+            tower_http::compression::CompressionLayer::new().compress_when(
+                tower_http::compression::predicate::DefaultPredicate::new()
+                    .and(tower_http::compression::predicate::NotForContentType::new("application/zip")),
+            ),
+        )
         .layer(tower_http::trace::TraceLayer::new_for_http())
         .with_state(st)
 }
 
+/// `photoalbum --healthcheck`: used by Docker; exits 0 when GET /api/health answers 200.
+fn healthcheck() -> ! {
+    use std::io::{Read, Write};
+    let bind = std::env::var("BIND").unwrap_or_else(|_| "0.0.0.0:5104".into());
+    let port = bind.rsplit(':').next().unwrap_or("5104");
+    let ok = (|| -> std::io::Result<bool> {
+        let mut s = std::net::TcpStream::connect(format!("127.0.0.1:{port}"))?;
+        s.set_read_timeout(Some(std::time::Duration::from_secs(3)))?;
+        s.write_all(b"GET /api/health HTTP/1.0\r\nHost: localhost\r\n\r\n")?;
+        let mut buf = [0u8; 32];
+        let n = s.read(&mut buf)?;
+        Ok(String::from_utf8_lossy(&buf[..n]).contains(" 200 "))
+    })()
+    .unwrap_or(false);
+    std::process::exit(if ok { 0 } else { 1 })
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async { let _ = tokio::signal::ctrl_c().await; };
+    let term = async {
+        if let Ok(mut s) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            s.recv().await;
+        }
+    };
+    tokio::select! { _ = ctrl_c => {}, _ = term => {} }
+    tracing::info!("Shutting down");
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    if std::env::args().any(|a| a == "--healthcheck") {
+        healthcheck();
+    }
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .init();
@@ -1163,20 +1308,25 @@ async fn main() -> anyhow::Result<()> {
     let db_url = std::env::var("DATABASE_URL")?;
     let dir = PathBuf::from(std::env::var("PHOTO_DIR").unwrap_or_else(|_| "/data/photos".into()));
     let bind = std::env::var("BIND").unwrap_or_else(|_| "0.0.0.0:5104".into());
-    std::fs::create_dir_all(dir.join(".thumbs"))?;
+    // no create_dir_all here: folders are created when the first photo is stored, so a restart
+    // doesn't wake the photo disk
 
-    let db = PgPoolOptions::new().max_connections(10).connect(&db_url).await?;
+    let db = PgPoolOptions::new()
+        .max_connections(10)
+        .acquire_timeout(std::time::Duration::from_secs(10))
+        .connect(&db_url)
+        .await?;
     sqlx::migrate!("./migrations").run(&db).await?;
-    migrate_storage(&db, &dir).await?;
     ensure_admin(&db, &std::env::var("ADMIN_PASSWORD").unwrap_or_else(|_| "admin".into())).await?;
 
-    let st = AppState { db, dir };
+    let st = AppState::new(db, dir);
     tokio::spawn(backfill_exif(st.clone()));
     let app = build_app(st);
 
     let listener = tokio::net::TcpListener::bind(&bind).await?;
     tracing::info!("Listening on {bind}");
-    axum::serve(listener, app).await?;
+    // finish running requests (uploads, exports) on docker stop instead of cutting them off
+    axum::serve(listener, app).with_graceful_shutdown(shutdown_signal()).await?;
     Ok(())
 }
 

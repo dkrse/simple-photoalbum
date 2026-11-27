@@ -4,6 +4,8 @@ A self-hosted photo album for several users, written in **Rust** ([Axum](https:/
 Photo files are stored on disk, named only by their SHA-256 hash with **no extension**.
 The database holds all metadata, including the original file name and the extension.
 
+**Current version:** 0.14.0. See [CHANGELOG.md](CHANGELOG.md). **Tests:** 59 backend and 37 browser end-to-end tests ([Tests](#tests)).
+
 ## Screenshots
 
 | | |
@@ -29,12 +31,15 @@ The database holds all metadata, including the original file name and the extens
 - **ZIP export:** export the current view or search, an album, or selected photos.
 - **Bulk actions on selected photos:** move them to a chosen album (or take them out of an album) in one step, export them as a ZIP, or **delete** them (you are asked to confirm).
 - **Viewer:** full-screen view, arrow keys, mouse-wheel zoom, drag to pan, and a details panel you can hide.
+- **Rotation:** small ↺ ↻ buttons next to *Dimensions* in the details panel (or `R` / `Shift+R`). The turn is only a preview until you click **Save changes**, together with title, tags and album, and it is dropped if you move to another photo first. Rotation is **metadata only**: no file is ever changed, so the original keeps its quality and its hash. The server always sends the stored files, exactly as fast as for unrotated photos, and the **browser turns them with CSS** in the viewer, grid, album covers and slideshow. Downloads and ZIP exports give the untouched original.
+- **Fast, smooth browsing:** the viewer sizes the photo up front, so the thumbnail placeholder and the full photo use the same box and there is no jump or flicker. The previous and next photos are preloaded, so the arrow keys switch instantly. The turning animation runs only when you click ↺/↻.
 - **Slideshow:** start it from the viewer with **▶ Slideshow** or the `S` key. Photos play in full screen, starting from the open photo and wrapping around at the end. The animation (fade, slide, zoom, Ken Burns, none), the time per photo (1–120 s) and whether to show the progress bar are set per user in Settings. While it plays: Space pauses, ←/→ go back and forward, Esc exits. The controls hide when the mouse is idle, and a bar at the bottom shows the time left.
 - **Users:**
   - a default `admin` account is created on first start,
   - the admin adds and deletes users and resets their passwords,
   - every user can change their own password,
   - users see only their own photos, the admin sees all photos.
+- **24-hour clock** for all dates and times (for example "Oct 16, 2026, 19:20").
 - **User settings:** default sort order (including random, which reshuffles on every page load), photos per page, infinite scroll or numbered pages, and accent color. Changes are **saved automatically**, with no Save button.
 - **Statistics** (admin only): storage and disk use, uploads per month, per-user numbers, cameras, formats, years and tags.
 - Modern responsive UI with dark and light themes.
@@ -44,11 +49,12 @@ The database holds all metadata, including the original file name and the extens
 ### Requirements
 
 - Linux server with **Docker** and **Docker Compose v2** (`docker compose version`)
+- An **existing PostgreSQL server in Docker** with a database **`photos`** (owner `postgres`). By default the container is `postgres_db` on the network `postgresql-db_postgres_network`. The app joins that network and creates its tables in `photos` on the first start.
 - About **3 GB** of free disk space for the build images (Rust toolchain, Debian, PostgreSQL)
 - Internet access during the build, to download base images and Rust crates
 - A directory for photos. The default is `/mnt/data/media/photos`.
 
-You do **not** need Rust or PostgreSQL on the host. Everything runs in containers.
+You do **not** need Rust on the host. The app runs in a container and uses the existing PostgreSQL container.
 
 ### Steps
 
@@ -58,7 +64,7 @@ cd /opt/apps/photoalbum            # or wherever you cloned/copied it
 
 # 2. set passwords: copy the template and edit it
 cp .env.example .env
-nano .env                          # POSTGRES_PASSWORD, ADMIN_PASSWORD
+nano .env                          # POSTGRES_PASSWORD (existing server), ADMIN_PASSWORD; optional DB_HOST / DB_NETWORK
 
 # 3. create the photo directory on the host
 sudo mkdir -p /mnt/data/media/photos
@@ -86,16 +92,15 @@ On the first start, the app:
 docker compose up -d --build app   # rebuilds the image, recreates only the app container
 ```
 
-Database migrations run on startup. Photos and the database are kept, because they live in `/mnt/data/media/photos` and in the `pgdata` volume.
+Database migrations run on startup. Photos and the database are kept, because they live in `/mnt/data/media/photos` and in the existing PostgreSQL server.
 
 ### Uninstalling
 
 ```bash
-docker compose down                # stop and remove the containers; data is kept
-docker compose down -v             # ALSO deletes the database volume (all metadata!)
+docker compose down                # stop and remove the app container; data is kept
 ```
 
-Photo files in `/mnt/data/media/photos` are never deleted by Docker.
+The metadata stays in the `photos` database on the existing PostgreSQL server, and the photo files stay in `/mnt/data/media/photos`. Remove them yourself if you really want to.
 
 ## Build
 
@@ -132,7 +137,8 @@ These are rough times measured on the reference server. They depend on CPU, disk
 | Rebuild with no changes | a few seconds | Docker reuses cached layers |
 | App start | **1–3 s** | migrations and admin check; filling in EXIF for old photos runs in the background |
 | First `docker compose run --rm test` | **4–6 min** | builds the test image (with libheif) and compiles in debug mode |
-| Later test runs | **~1 min** | incremental compile, thanks to the `test-target` volume; the 34 tests run in ~20 s |
+| Later test runs | **~1 min** | incremental compile, thanks to the `test-target` volume; the 59 backend tests run in ~30 s |
+| `docker compose --profile e2e run --rm e2e` | **~1.5 min** | starts the isolated stack; the 37 browser tests run in ~80 s |
 | ZIP export | seconds | files are stored without compression; ~1 GB takes about as long as copying 1 GB |
 
 ## Configuration
@@ -141,9 +147,11 @@ Set these environment variables in the `app` service in `docker-compose.yml`:
 
 | Variable         | Default            | Description                                   |
 |------------------|--------------------|-----------------------------------------------|
-| `DATABASE_URL`   | required           | PostgreSQL connection string                  |
+| `DATABASE_URL`   | required           | PostgreSQL connection string. In compose it is built from `POSTGRES_PASSWORD`, `DB_HOST` (default `postgres_db`) and the database `photos` |
+| `DB_NETWORK`     | `postgresql-db_postgres_network` | Docker network of the existing PostgreSQL container (compose only) |
 | `PHOTO_DIR`      | `/data/photos`     | Where photos are stored inside the container  |
 | `BIND`           | `0.0.0.0:5104`     | Address and port the server listens on        |
+| `PHOTO_HOST_DIR` | –                  | Host path of the photo directory, only shown on the statistics page |
 | `ADMIN_PASSWORD` | `admin`            | Password of the default admin (first start only) |
 | `RUST_LOG`       | `info`             | Log level                                     |
 
@@ -170,16 +178,28 @@ The file on disk carries no name or extension. These live in the database:
 | `mime`          | `image/heic`       | Content type sent to browsers                           |
 
 Downloads and ZIP exports use `original_name`. If the original name has no extension, `ext` is added.
-Files saved by versions before 0.6.0 as `<hash>.<ext>` are renamed automatically on startup.
+A user rotation is stored only in the `rotation` column. Files on disk are never changed after upload.
 
-The database lives in the Docker volume `pgdata`. Database migrations in `migrations/` run on startup.
+Metadata lives in the database **`photos`** on the existing PostgreSQL server (`postgres_db`). Migrations in `migrations/` run on startup, and the table `_sqlx_migrations` records which ones are applied.
+
+## Performance & stability
+
+- **Health check:** `GET /api/health` (no login) checks the database. Docker runs `photoalbum --healthcheck` every 30 s, and `docker compose ps` shows `healthy`.
+- **Graceful shutdown:** on `docker stop` the app finishes running uploads and exports (up to 60 s) before it exits.
+- **Files are streamed** from disk, never loaded whole into memory, and sent with `Content-Length`. Photos and thumbnails get the content hash as an `ETag` and `Cache-Control: immutable`, so the browser loads every thumbnail only once and revalidation answers `304`.
+- **Compression:** JSON, HTML, JS and CSS are sent with gzip or brotli. API answers shrink about 6×. Images and ZIP files are left as they are, since they are already compressed.
+- **Limited image processing:** at most one image decode per CPU core (up to 8) runs at a time, so many uploads at once can't exhaust memory.
+- **Same picture at the same time:** uploads and deletes of the same content hash are serialised. A file is only removed when no row uses it any more, so there are never rows without files, or files deleted from under a new upload.
+- **Database:** indexes for album pages, date-taken sort and favorites (migration `0007`). Connections are pooled, with a 10 s acquire timeout.
+- **Idle HDD can sleep:** the photo disk (`/mnt/data/media/photos`) is only touched when photos are actually shown, uploaded, downloaded, exported or deleted. When nobody has the page open the app does no disk I/O there. The health check only asks the database, there are no background jobs, and a restart doesn't scan the folders. Measured: 0 reads and writes on the HDD over 2 minutes idle and during a restart.
+- **Frontend:** only the newest search answer is shown, the album list is cached for the viewer, and thumbnails are decoded asynchronously and lazy-loaded.
 
 ## Backup
 
 - **Photos:** back up `/mnt/data/media/photos`.
 - **Metadata:**
   ```bash
-  docker compose exec db pg_dump -U postgres photos > photos-$(date +%F).sql
+  docker exec postgres_db pg_dump -U postgres photos > photos-$(date +%F).sql
   ```
 
 ## Tests
@@ -187,16 +207,16 @@ The database lives in the Docker volume `pgdata`. Database migrations in `migrat
 There are two test suites:
 
 ```bash
-docker compose run --rm test                 # backend: 38 Rust unit and API tests
-docker compose --profile e2e run --rm e2e    # frontend: 15 browser end-to-end tests
+docker compose run --rm test                 # backend: 59 Rust unit and API tests
+docker compose --profile e2e run --rm e2e    # frontend: 37 browser end-to-end tests
 docker compose --profile e2e rm -sf db-e2e app-e2e   # stop the e2e stack afterwards
 ```
 
 ### Backend tests (Rust)
 
 The test container includes libheif, so the HEIC tests run too.
-Every integration test uses `#[sqlx::test]`, which creates and later drops its own temporary database. The `photos` database and your photo files are never touched.
-There are 38 tests: unit tests for EXIF and date parsing, HEIC detection, file names, passwords and disk usage, and API tests for:
+Every integration test uses `#[sqlx::test]`, which creates and later drops its own temporary database on a **separate, throwaway PostgreSQL container** (`db-test`, in memory). The shared server, the `photos` database and your photo files are never touched. Stop it afterwards with `docker compose --profile test rm -sf db-test`.
+There are 59 tests: unit tests for EXIF and date parsing, HEIC detection, file names, passwords and disk usage, and API tests for:
 
 - authentication and sessions,
 - user management,
@@ -208,8 +228,11 @@ There are 38 tests: unit tests for EXIF and date parsing, HEIC detection, file n
 - pagination and random order,
 - settings, including the slideshow animation, interval and progress bar,
 - albums, including moving photos in bulk,
-- ZIP export,
-- statistics.
+- ZIP export, including non-ASCII names and unique names inside the archive,
+- statistics,
+- performance and stability: the health endpoint, ETag/304 and caching headers, compression (and none for images and ZIP), streaming a large file, 12 uploads at once, the same picture uploaded 6× at the same time (stored once), delete racing a re-upload of the same picture, a failed INSERT leaving no files, a double delete giving 404 instead of 500, and huge page numbers,
+- idle HDD: no access to the photo directory at startup, in health checks or in metadata requests,
+- rotation: width and height swapped, rotated photos served as the unchanged stored files (same bytes, same ETag), all directions and a full turn, EXIF orientation plus rotation, permissions and validation, saved together with the form, and **no file written or changed**.
 
 ### Browser end-to-end tests (Puppeteer)
 
@@ -223,10 +246,21 @@ The images used in the tests are generated in the browser. Every test runs in it
 - upload: the progress ring with no per-file list, the dialog closing by itself, duplicates, and changing the album during an upload (with a slowed-down network),
 - selection: the Select / Unselect toggle, moving to an album and back out, and deleting,
 - viewer: hiding the details panel, EXIF on demand, and mouse-wheel zoom,
+- rotation: preview only, `R` / `Shift+R`, preview dropped when moving on, album and rotation stored only on Save changes, grid card turned, photo turned on screen, no 360° spin after saving, the turned photo centred (equal black bands) in preview and after saving, zoom still anchored at the cursor (also for turned photos), no size jump between thumbnail and photo while browsing, preloaded neighbours, a turned photo in the grid and in the slideshow (covering exactly the window),
 - slideshow: start from the viewer, full window, automatic advance, pause, navigation and wrap-around, exit back to the viewer, all 5 animations, the progress bar switched on and off, and auto-saved settings,
+- users page (admin): full width; create, duplicate name, password reset and delete through the UI; no Delete button for your own account,
+- the password change dialog: mismatch, wrong current password, success,
+- albums in the UI: create, open, rename, ZIP export named after the album, delete keeps the photos,
+- search with an empty-state message, and the `/` shortcut,
+- favorites: the heart on a card, the Favorites view, unfavoriting,
+- numbered pages: the pager and switching pages,
+- ZIP export of the current view,
+- dates on the 24-hour clock in the grid and the viewer,
+- the theme toggle being kept after a reload, the mobile menu, and logout,
+- regression tests: a selection is cleared on a new search, slow search answers never overwrite newer ones, fast viewer navigation loads the album list once, Esc in a text field doesn't close the viewer, a non-ASCII album exports as ZIP, the slideshow counter is right on numbered pages, the disk path on the statistics page,
 - the statistics page for admins.
 
-A full run takes about 30 s, plus the time to start the stack.
+A full run takes about 75 s, plus the time to start the stack.
 
 ## Development
 
@@ -240,7 +274,7 @@ scripts/           screenshots.js and seed-demo.js: regenerate docs/screenshots
 migrations/        SQL migrations (run on startup)
 static/            frontend (vanilla HTML/CSS/JS, no build step)
 Dockerfile         multi-stage build (rust → debian-slim + libheif)
-docker-compose.yml app, db and test services
+docker-compose.yml app (uses the existing postgres_db), test and e2e services
 ```
 
 The frontend is served from `static/`. After changing it, rebuild the image: `docker compose up -d --build app`.
@@ -280,7 +314,8 @@ All endpoints are under `/api` and use a session cookie.
 | `POST /login`, `POST /logout`, `GET /me` | Sign in, sign out, current user and settings |
 | `POST /me/password`, `GET/PUT /me/settings` | Change own password, user preferences |
 | `GET/POST /photos` | List with `q`, `album`, `favorite`, `sort`, `seed`, `page`, `page_size`; upload as multipart (`files`, `album_id`) |
-| `GET/PATCH/DELETE /photos/:id` | Photo metadata |
+| `GET/PATCH/DELETE /photos/:id` | Photo metadata. `PATCH` also takes `rotation` (0/90/180/270), stored as metadata only |
+| `POST /photos/:id/rotate` | Rotate by `{degrees: 90 / -90 / 180}` (metadata only) |
 | `POST /photos/delete` | Delete several photos: `{ids}`. Users delete only their own photos, admins any |
 | `POST /photos/album` | Put several photos into an album: `{ids, album_id}`, where `0` means no album |
 | `GET /photos/:id/file[?download=1]`, `/thumb`, `/exif` | Original or preview, thumbnail, EXIF |
