@@ -4,6 +4,38 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and the project follows [Semantic Versioning](https://semver.org/).
 
+## [0.8.0] - 2026-11-27
+### Changed
+- **Settings:** the panels span the full width of the page, and the preferences sit side by side. There is no **Save preferences** button any more: every change is saved right away and confirmed with "Saved". The page size is saved on blur or Enter. Invalid values are refused and the field goes back to the saved value.
+### Removed
+- The 🎲 shuffle button in the top bar. Random order is reshuffled anyway when the page is reloaded.
+### Added
+- **Browser end-to-end tests** (`tests/e2e/run.js`, 13 tests, Puppeteer). They run in an isolated Docker stack (`db-e2e` with an in-memory database, `app-e2e` and `e2e`): `docker compose --profile e2e run --rm e2e`.
+
+## [0.7.3] - 2026-11-27
+### Changed
+- The **Select** button works as a toggle. In selection mode it reads **✕ Unselect** and is highlighted. Clicking it clears the selection, hides the selection bar and changes back to **☑ Select**. The state is kept when the view is redrawn, for example after a search or a sort change.
+
+## [0.7.2] - 2026-11-27
+### Added
+- Selection bar: **Delete** removes all selected photos after a confirmation. The database rows, the originals, the thumbnails and the HEIC previews are all deleted.
+- `POST /api/photos/delete` (`{ids}`): users delete only their own photos, admins any. In a mixed selection only your own photos are deleted, and a notification says how many could not be deleted.
+- 2 tests (37 in total): `bulk_delete_own_photos_and_files` and `bulk_delete_respects_ownership`.
+
+## [0.7.1] - 2026-11-27
+### Added
+- Selection bar: **Move to album…**. Pick an album (or "Remove from album") and click **Move** to put all selected photos there in one step. Admins see every album, with the owner's name.
+- Photos can only go into their owner's albums. Photos that can't be moved are skipped, and a notification says how many.
+- On small screens the selection bar wraps onto more lines.
+
+## [0.7.0] - 2026-11-27
+### Changed
+- **Upload dialog:** the list of files is gone. Progress is shown as one **progress ring** with the percentage, "x / y photos" and the data size. The dialog closes when the upload is done, and the result is shown in a notification (duplicates and errors as separate notifications).
+- Changing the album **during an upload** puts **all** photos of that upload into the new album, including the ones already uploaded (choosing "None" takes them out).
+### Added
+- `POST /api/photos/album` moves several photos into an album at once. It checks ownership: only the album owner's photos can go into an album.
+- Test `move_photos_to_album` (35 tests in total), and a screenshot of the upload progress.
+
 ## [0.6.1] - 2026-11-27
 ### Added
 - 15 screenshots in `README.md` (`docs/screenshots/`), and the script that makes them (`scripts/screenshots.js`, headless Chrome through Docker).

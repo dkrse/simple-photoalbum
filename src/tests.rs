@@ -777,3 +777,93 @@ async fn legacy_files_with_extension_are_migrated(pool: PgPool) {
     migrate_storage(&pool, &t.dir).await.unwrap();
     assert_eq!(t.get(&format!("/api/photos/{id}/file"), &c).await.body, png(42));
 }
+
+// ---------------- moving photos between albums (album changed during upload) ----------------
+#[sqlx::test(migrations = "./migrations")]
+async fn move_photos_to_album(pool: PgPool) {
+    let t = setup(pool).await;
+    let (u, other, admin) = (t.user("uma").await, t.user("olaf").await, t.admin().await);
+    let a1 = t.post("/api/albums", &u, json!({"name": "First"})).await.json()["id"].as_i64().unwrap();
+    let a2 = t.post("/api/albums", &u, json!({"name": "Second"})).await.json()["id"].as_i64().unwrap();
+    let oa = t.post("/api/albums", &other, json!({"name": "Other"})).await.json()["id"].as_i64().unwrap();
+    // first files went to album 1 ...
+    let r = t.upload(&u, &[("1.png", png(1)), ("2.png", png(2))], Some(a1 as i32)).await;
+    let mut ids: Vec<i64> = r["uploaded"].as_array().unwrap().iter().map(|v| v.as_i64().unwrap()).collect();
+    // ... then the user switched to album 2 for the rest
+    ids.extend(t.upload(&u, &[("3.png", png(3))], Some(a2 as i32)).await["uploaded"].as_array().unwrap().iter().map(|v| v.as_i64().unwrap()));
+    let foreign = t.upload_one(&other, "x.png", 9).await;
+
+    let mv = |c: &str, ids: Vec<i64>, album: i64| {
+        let c = c.to_string();
+        let tr = &t;
+        async move { tr.post("/api/photos/album", &c, json!({"ids": ids, "album_id": album})).await }
+    };
+    let r = mv(&u, ids.clone(), a2).await;
+    assert_eq!(r.json()["updated"], 3);
+    assert_eq!(t.get(&format!("/api/photos?album={a2}"), &u).await.json()["total"], 3);
+    assert_eq!(t.get(&format!("/api/photos?album={a1}"), &u).await.json()["total"], 0);
+
+    // someone else's photos are never moved; foreign albums are refused
+    assert_eq!(mv(&u, vec![foreign], a2).await.json()["updated"], 0);
+    assert_eq!(mv(&u, ids.clone(), oa).await.status, StatusCode::BAD_REQUEST);
+    assert_eq!(mv(&other, ids.clone(), 0).await.json()["updated"], 0);
+    // admin can only put a user's photos into that user's album
+    assert_eq!(mv(&admin, vec![foreign], a1).await.json()["updated"], 0);
+    // 0 = no album
+    assert_eq!(mv(&u, ids, 0).await.json()["updated"], 3);
+    assert_eq!(t.get(&format!("/api/photos?album={a2}"), &u).await.json()["total"], 0);
+}
+
+// ---------------- bulk delete (selection) ----------------
+#[sqlx::test(migrations = "./migrations")]
+async fn bulk_delete_own_photos_and_files(pool: PgPool) {
+    let t = setup(pool).await;
+    let u = t.user("dora").await;
+    let ids: Vec<i64> = vec![t.upload_one(&u, "a.png", 1).await, t.upload_one(&u, "b.png", 2).await, t.upload_one(&u, "c.png", 3).await];
+    let hashes: Vec<String> = {
+        let mut v = vec![];
+        for id in &ids { v.push(t.get(&format!("/api/photos/{id}"), &u).await.json()["sha256"].as_str().unwrap().to_string()); }
+        v
+    };
+    let r = t.post("/api/photos/delete", &u, json!({"ids": [ids[0], ids[2]]})).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.json()["deleted"], 2);
+    // rows and files of deleted photos are gone, the third photo is untouched
+    let left = t.get("/api/photos", &u).await.json();
+    assert_eq!(left["total"], 1);
+    assert_eq!(left["photos"][0]["id"].as_i64(), Some(ids[1]));
+    for (i, h) in hashes.iter().enumerate() {
+        let exists = t.dir.join(&h[..2]).join(h).exists();
+        assert_eq!(exists, i == 1, "original {i}");
+        assert_eq!(thumb_path(&t.dir, h).exists(), i == 1, "thumb {i}");
+    }
+    // the same picture can be uploaded again after deleting it
+    assert_eq!(t.upload(&u, &[("a-again.png", png(1))], None).await["uploaded"].as_array().unwrap().len(), 1);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn bulk_delete_respects_ownership(pool: PgPool) {
+    let t = setup(pool).await;
+    let (a, b, admin) = (t.user("amos").await, t.user("bea").await, t.admin().await);
+    let pa = t.upload_one(&a, "a.png", 11).await;
+    let pb = t.upload_one(&b, "b.png", 12).await;
+    let pb2 = t.upload_one(&b, "b2.png", 13).await;
+
+    // a user can't delete someone else's photo; mixed selections delete only own photos
+    assert_eq!(t.post("/api/photos/delete", &a, json!({"ids": [pb]})).await.json()["deleted"], 0);
+    assert_eq!(t.post("/api/photos/delete", &a, json!({"ids": [pa, pb]})).await.json()["deleted"], 1);
+    assert_eq!(t.get(&format!("/api/photos/{pb}"), &b).await.status, StatusCode::OK);
+
+    // empty, unknown ids and bad input
+    assert_eq!(t.post("/api/photos/delete", &b, json!({"ids": []})).await.json()["deleted"], 0);
+    assert_eq!(t.post("/api/photos/delete", &b, json!({"ids": [999999]})).await.json()["deleted"], 0);
+    assert!(t.post("/api/photos/delete", &b, json!({"ids": "x"})).await.status.is_client_error());
+    assert_eq!(t.call(Method::POST, "/api/photos/delete", None, Some(json!({"ids": [pb]}))).await.status, StatusCode::UNAUTHORIZED);
+
+    // admin can delete any user's photos
+    assert_eq!(t.post("/api/photos/delete", &admin, json!({"ids": [pb, pb2]})).await.json()["deleted"], 2);
+    assert_eq!(t.get("/api/photos", &b).await.json()["total"], 0);
+    // album counts follow
+    let st = t.get("/api/admin/stats", &admin).await.json();
+    assert_eq!(st["totals"]["photos"], 0);
+}

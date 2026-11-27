@@ -81,6 +81,9 @@ kbd{font-size:11px;border:1px solid var(--line);border-radius:6px;padding:1px 6p
 
 /* tables / panels */
 .panel{background:var(--panel);border:1px solid var(--line);border-radius:18px;padding:22px;margin-bottom:20px;max-width:900px}
+.panel.full{max-width:none}
+.prefs{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:14px}
+.panel .hint{margin:12px 0 0;font-size:12px}
 .panel h3{margin:0 0 14px}
 .form-row{display:flex;gap:10px;align-items:end;flex-wrap:wrap}.form-row>label{flex:1;min-width:160px}
 .check{display:flex;align-items:center;gap:8px;flex-direction:row;color:var(--text);font-size:14px}.check input{width:auto}
@@ -113,6 +116,14 @@ th{font-size:12px;color:var(--muted);font-weight:600}
 .drop{border:2px dashed var(--line);border-radius:18px;padding:40px 20px;text-align:center;cursor:pointer;transition:.2s}
 .drop.over,.drop:hover{border-color:var(--accent);background:color-mix(in srgb,var(--accent) 7%,transparent)}
 .drop .big{font-size:40px}
+.upring{position:relative;display:grid;justify-items:center;gap:4px;padding:10px 0}
+.upring svg{transform:rotate(-90deg)}
+.upring .track-c{fill:none;stroke:var(--panel2);stroke-width:10}
+.upring .prog-c{fill:none;stroke-width:10;stroke-linecap:round;stroke-dasharray:326.73;stroke-dashoffset:326.73;transition:stroke-dashoffset .25s ease}
+.upring .ring-txt{position:absolute;top:10px;height:170px;display:grid;place-content:center;text-align:center}
+.upring .ring-txt b{font-size:34px;letter-spacing:-.03em;font-variant-numeric:tabular-nums}
+.upring .ring-txt small{color:var(--muted);font-size:12px}
+.upring p{margin:4px 0 0;font-size:12px}
 .uplist{display:grid;gap:6px;max-height:240px;overflow:auto;font-size:12px}
 .uprow{display:grid;grid-template-columns:1fr auto;gap:8px;align-items:center}
 .bar{grid-column:1/-1;height:4px;background:var(--panel2);border-radius:4px;overflow:hidden}.bar i{display:block;height:100%;width:0;background:linear-gradient(90deg,var(--accent),var(--accent2));transition:width .2s}
@@ -127,7 +138,9 @@ th{font-size:12px;color:var(--muted);font-weight:600}
 .card.sel{outline:3px solid var(--accent);outline-offset:-3px}
 .card.sel::after{content:"✓";position:absolute;top:8px;left:8px;width:26px;height:26px;border-radius:50%;background:var(--accent);color:#fff;display:grid;place-items:center;font-weight:700}
 .selecting .card{cursor:pointer}
-.selbar{position:fixed;bottom:24px;left:50%;transform:translateX(-50%);z-index:40;display:flex;gap:10px;align-items:center;padding:10px 14px;border-radius:16px;background:var(--glass);backdrop-filter:blur(16px);border:1px solid var(--line);box-shadow:0 20px 50px #0008}
+.selsep{width:1px;height:22px;background:var(--line)}
+.select.sm{padding:6px 10px;font-size:12px;max-width:220px}
+.selbar{position:fixed;bottom:24px;left:50%;transform:translateX(-50%);z-index:40;display:flex;gap:10px;align-items:center;padding:10px 14px;border-radius:16px;background:var(--glass);backdrop-filter:blur(16px);border:1px solid var(--line);box-shadow:0 20px 50px #0008;flex-wrap:wrap;justify-content:center;max-width:calc(100vw - 24px)}
 .exif{display:grid;grid-template-columns:auto 1fr;gap:4px 12px;font-size:12px;padding:10px;border-radius:10px;background:var(--panel2)}
 .exif dt{color:var(--muted)}.exif dd{margin:0;word-break:break-word}
 .tiles{display:grid;grid-template-columns:repeat(auto-fill,minmax(170px,1fr));gap:12px;margin-bottom:20px}

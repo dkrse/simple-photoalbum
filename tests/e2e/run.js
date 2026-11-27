@@ -1,0 +1,362 @@
+// Browser end-to-end tests (Puppeteer). Run: docker compose --profile e2e run --rm e2e
+// Runs against the isolated app-e2e instance (own in-memory database, temp photo dir).
+const puppeteer = require('puppeteer');
+
+const URL = process.env.APP_URL || 'http://localhost:5104/';
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+// ---------- tiny test runner ----------
+const tests = [];
+const test = (name, fn) => tests.push({ name, fn });
+function assert(cond, msg) { if (!cond) throw new Error(msg); }
+function eq(a, b, msg) { if (JSON.stringify(a) !== JSON.stringify(b)) throw new Error(`${msg}: expected ${JSON.stringify(b)}, got ${JSON.stringify(a)}`); }
+
+// ---------- API helpers (from Node) ----------
+async function apiLogin(user, pass) {
+  const r = await fetch(URL + 'api/login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username: user, password: pass }) });
+  if (!r.ok) throw new Error(`login ${user}: ${r.status}`);
+  return r.headers.get('set-cookie').split(';')[0];
+}
+async function api(cookie, path, opt = {}) {
+  const r = await fetch(URL + 'api' + path, {
+    method: opt.method || (opt.body ? 'POST' : 'GET'),
+    headers: { Cookie: cookie, ...(opt.body ? { 'Content-Type': 'application/json' } : {}) },
+    body: opt.body ? JSON.stringify(opt.body) : undefined,
+  });
+  const t = await r.text();
+  return { status: r.status, json: t ? JSON.parse(t) : null };
+}
+async function waitForApp() {
+  for (let i = 0; i < 120; i++) {
+    try { const r = await fetch(URL + 'api/me'); if (r.status === 401) return; } catch {}
+    await sleep(500);
+  }
+  throw new Error('app did not start');
+}
+
+// ---------- page helpers ----------
+let browser;
+async function newPage() {
+  // every test gets its own incognito context: separate cookies / localStorage
+  const ctx = await browser.createBrowserContext();
+  const p = await ctx.newPage();
+  const close = p.close.bind(p);
+  p.close = async () => { await close(); await ctx.close(); };
+  await p.setViewport({ width: 1440, height: 900 });
+  // native confirm() dialogs are auto-accepted
+  await p.evaluateOnNewDocument(() => { window.confirm = () => true; });
+  return p;
+}
+const click = (p, sel) => p.evaluate(s => { const e = document.querySelector(s); if (!e) throw new Error('no element ' + s); e.click(); }, sel);
+const text = (p, sel) => p.$eval(sel, e => e.textContent.trim());
+const exists = (p, sel) => p.$(sel).then(Boolean);
+const visible = (p, sel) => p.evaluate(s => { const e = document.querySelector(s); return !!e && !e.closest('.hidden') && e.getClientRects().length > 0; }, sel);
+const toasts = p => p.$$eval('.toast', ts => ts.map(t => t.textContent));
+async function waitFor(p, fn, arg, timeout = 15000) { await p.waitForFunction(fn, { timeout, polling: 100 }, arg); }
+
+async function login(p, user, pass) {
+  await p.goto(URL);
+  await p.waitForSelector('#loginForm input[name=username]');
+  await p.type('input[name=username]', user);
+  await p.type('input[name=password]', pass);
+  await click(p, '#loginForm button');
+  await waitFor(p, () => !document.querySelector('#app').classList.contains('hidden') && document.querySelector('#nav a'));
+  await sleep(300);
+}
+/** pageApi: call the app's own API from inside the page (uses the page's session cookie) */
+const pageApi = (p, path, opt) => p.evaluate((path, opt) => api(path, opt), path, opt || {});
+
+/** Upload n unique generated images through the real upload dialog code. */
+async function uploadGenerated(p, n, { album = null, prefix = 'e2e', wait = true, seed = Math.random() } = {}) {
+  await p.evaluate(async (n, album, prefix, seed, wait) => {
+    const files = [];
+    for (let i = 0; i < n; i++) {
+      const c = document.createElement('canvas'); c.width = 640; c.height = 480;
+      const g = c.getContext('2d');
+      const img = g.createImageData(640, 480);
+      let x = Math.floor(seed * 1e9) + i * 7919;
+      for (let k = 0; k < img.data.length; k++) { x = (x * 1103515245 + 12345) & 0x7fffffff; img.data[k] = k % 4 === 3 ? 255 : x & 255; }
+      g.putImageData(img, 0, 0);
+      const blob = await new Promise(r => c.toBlob(r, 'image/png'));
+      files.push(new File([blob], `${prefix}-${i + 1}.png`, { type: 'image/png' }));
+    }
+    await uploadModal();
+    if (album !== null) $('#upAlbum').value = String(album);
+    const done = uploadFiles(files);
+    if (wait) await done;
+  }, n, album, prefix, seed, wait);
+}
+const cards = p => p.$$eval('.card', cs => cs.length);
+
+// ======================================================================
+// tests
+// ======================================================================
+test('login: wrong password shows an error, right one opens the library', async () => {
+  const p = await newPage();
+  await p.goto(URL);
+  await p.waitForSelector('#loginForm input[name=username]');
+  await p.type('input[name=username]', 'admin');
+  await p.type('input[name=password]', 'nope');
+  await click(p, '#loginForm button');
+  await waitFor(p, () => document.querySelector('#loginErr').textContent.length > 0);
+  assert((await text(p, '#loginErr')).includes('Invalid'), 'error message');
+  await login(p, 'admin', 'admin');
+  assert(await visible(p, '#nav a[data-v="statistics"]'), 'admin sees Statistics');
+  assert(await visible(p, '#nav a[data-v="users"]'), 'admin sees Users');
+  await p.close();
+});
+
+test('member does not see admin pages', async () => {
+  const p = await newPage();
+  await login(p, 'alice', 'alice123');
+  assert(!(await exists(p, '#nav a[data-v="statistics"]')), 'no Statistics for members');
+  assert(!(await exists(p, '#nav a[data-v="users"]')), 'no Users for members');
+  const r = await p.evaluate(() => fetch('/api/admin/stats').then(r => r.status));
+  eq(r, 403, 'admin stats API');
+  await p.close();
+});
+
+test('no shuffle button, not even with random sort', async () => {
+  const p = await newPage();
+  await login(p, 'alice', 'alice123');
+  assert(!(await exists(p, '#shuffleBtn')), 'shuffle button must not exist');
+  await p.select('#sort', 'random');
+  await sleep(500);
+  assert(!(await exists(p, '#shuffleBtn')), 'shuffle button must not exist with random sort');
+  eq(await p.$eval('#sort', e => e.value), 'random', 'random sort selected');
+  await p.close();
+});
+
+test('settings: full-width panels, no Save button, changes are saved automatically', async () => {
+  const p = await newPage();
+  await login(p, 'alice', 'alice123');
+  await click(p, '#nav a[data-v="settings"]');
+  await p.waitForSelector('#prefForm');
+  // no save button
+  const buttons = await p.$$eval('#content button', bs => bs.map(b => b.textContent));
+  assert(!buttons.some(b => /save/i.test(b)), 'no Save button: ' + buttons.join(', '));
+  // panels span the whole content width
+  const w = await p.evaluate(() => {
+    const c = document.querySelector('#content'), cs = getComputedStyle(c);
+    const inner = c.clientWidth - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight);
+    return { inner, panels: [...document.querySelectorAll('#content .panel')].map(e => e.getBoundingClientRect().width) };
+  });
+  eq(w.panels.length, 3, 'three panels');
+  w.panels.forEach((pw, i) => assert(Math.abs(pw - w.inner) < 2, `panel ${i} width ${pw} != ${w.inner}`));
+
+  // sort: saved on change and applied to the top bar
+  await p.select('#prefForm select[name=sort]', 'name');
+  await waitFor(p, () => [...document.querySelectorAll('.toast')].some(t => t.textContent === 'Saved'));
+  eq((await pageApi(p, '/me/settings')).sort, 'name', 'sort saved');
+  eq(await p.$eval('#sort', e => e.value), 'name', 'top bar sort follows');
+
+  // paging
+  await p.select('#prefForm select[name=paging]', 'pages');
+  await waitFor(p, () => true); await sleep(600);
+  eq((await pageApi(p, '/me/settings')).paging, 'pages', 'paging saved');
+
+  // page size: valid value saved on Enter
+  await p.$eval('#prefForm input[name=page_size]', e => { e.value = ''; });
+  await p.type('#prefForm input[name=page_size]', '24');
+  await p.keyboard.press('Enter');
+  await sleep(700);
+  eq((await pageApi(p, '/me/settings')).page_size, 24, 'page size saved');
+
+  // page size: invalid value is refused and reverted
+  await p.$eval('#prefForm input[name=page_size]', e => { e.value = '0'; e.dispatchEvent(new Event('change', { bubbles: true })); });
+  await sleep(500);
+  eq(await p.$eval('#prefForm input[name=page_size]', e => e.value), '24', 'invalid value reverted');
+  assert((await toasts(p)).some(t => t.includes('between 1 and 500')), 'error toast shown');
+  eq((await pageApi(p, '/me/settings')).page_size, 24, 'server value unchanged');
+
+  // reset for other tests
+  await pageApi(p, '/me/settings', { method: 'PUT', body: { sort: 'added', page_size: 60, paging: 'infinite', accent: 'violet' } });
+  await p.close();
+});
+
+test('settings: accent color applies at once and is stored', async () => {
+  const p = await newPage();
+  await login(p, 'alice', 'alice123');
+  await click(p, '#nav a[data-v="settings"]');
+  await p.waitForSelector('#swatches');
+  await click(p, '#swatches [data-acc="blue"]');
+  await sleep(600);
+  eq(await p.evaluate(() => document.documentElement.style.getPropertyValue('--accent')), '#3b82f6', 'css variable');
+  eq((await pageApi(p, '/me/settings')).accent, 'blue', 'stored on the server');
+  await pageApi(p, '/me/settings', { method: 'PUT', body: { sort: 'added', page_size: 60, paging: 'infinite', accent: 'violet' } });
+  await p.close();
+});
+
+test('upload: progress ring, dialog closes by itself, photos appear', async () => {
+  const p = await newPage();
+  await login(p, 'alice', 'alice123');
+  const cdp = await p.createCDPSession();
+  await cdp.send('Network.emulateNetworkConditions', { offline: false, latency: 50, downloadThroughput: -1, uploadThroughput: 400 * 1024 });
+  await uploadGenerated(p, 4, { prefix: 'ring', wait: false });
+  await waitFor(p, () => !document.querySelector('#upring').classList.contains('hidden'));
+  assert(!(await exists(p, '#uplist .uprow')), 'no per-file list');
+  assert(/^\d+%$/.test(await text(p, '#ringPct')), 'percentage shown');
+  assert((await text(p, '#ringCount')).endsWith('/ 4 photos'), 'photo counter shown');
+  await waitFor(p, () => document.querySelector('#modal').classList.contains('hidden'), null, 60000);
+  await cdp.send('Network.emulateNetworkConditions', { offline: false, latency: 0, downloadThroughput: -1, uploadThroughput: -1 });
+  assert((await toasts(p)).some(t => t.startsWith('4 uploaded')), 'summary toast: ' + (await toasts(p)));
+  await waitFor(p, () => document.querySelectorAll('.card').length >= 4);
+  await p.close();
+});
+
+test('upload: duplicates are reported', async () => {
+  const p = await newPage();
+  await login(p, 'alice', 'alice123');
+  await uploadGenerated(p, 1, { prefix: 'dup', seed: 0.42 });
+  await uploadGenerated(p, 1, { prefix: 'dup', seed: 0.42 });
+  await sleep(300);
+  const t = await toasts(p);
+  assert(t.some(x => x.includes('1 duplicates skipped')), 'duplicate summary: ' + t);
+  assert(t.some(x => x.includes('duplicate')), 'duplicate detail');
+  await p.close();
+});
+
+test('upload: changing the album during upload moves ALL photos of that upload', async () => {
+  const p = await newPage();
+  await login(p, 'alice', 'alice123');
+  const a = (await pageApi(p, '/albums', { body: { name: 'Before' } })).id;
+  const b = (await pageApi(p, '/albums', { body: { name: 'After' } })).id;
+  const cdp = await p.createCDPSession();
+  await cdp.send('Network.emulateNetworkConditions', { offline: false, latency: 50, downloadThroughput: -1, uploadThroughput: 250 * 1024 });
+  await uploadGenerated(p, 4, { album: a, prefix: 'switch', wait: false });
+  // wait until at least one photo is already stored in album "Before"
+  await waitFor(p, () => /^[1-3] \//.test(document.querySelector('#ringCount').textContent), null, 60000);
+  await p.select('#upAlbum', String(b));
+  await waitFor(p, () => document.querySelector('#modal').classList.contains('hidden'), null, 60000);
+  await cdp.send('Network.emulateNetworkConditions', { offline: false, latency: 0, downloadThroughput: -1, uploadThroughput: -1 });
+  eq((await pageApi(p, `/photos?album=${b}`)).total, 4, 'all in "After"');
+  eq((await pageApi(p, `/photos?album=${a}`)).total, 0, 'none left in "Before"');
+  await p.close();
+});
+
+test('selection: Select / Unselect toggle', async () => {
+  const p = await newPage();
+  await login(p, 'alice', 'alice123');
+  await p.waitForSelector('.card');
+  eq(await text(p, '#selBtn'), '☑ Select', 'initial label');
+  await click(p, '#selBtn');
+  await click(p, '.card[data-i="0"]'); await click(p, '.card[data-i="1"]');
+  eq(await text(p, '#selBtn'), '✕ Unselect', 'label in selection mode');
+  eq(await p.$$eval('.card.sel', c => c.length), 2, 'two selected');
+  assert(await visible(p, '#selbar'), 'selection bar shown');
+  await click(p, '#selBtn');
+  eq(await text(p, '#selBtn'), '☑ Select', 'label after unselect');
+  eq(await p.$$eval('.card.sel', c => c.length), 0, 'selection cleared');
+  assert(!(await visible(p, '#selbar')), 'selection bar hidden');
+  // clicking a card outside selection mode opens the viewer, not a selection
+  await click(p, '.card[data-i="0"]');
+  assert(await visible(p, '#lightbox'), 'viewer opens');
+  await p.close();
+});
+
+test('selection: move selected photos to an album and remove them again', async () => {
+  const p = await newPage();
+  await login(p, 'alice', 'alice123');
+  const album = (await pageApi(p, '/albums', { body: { name: 'Picked' } })).id;
+  await p.goto(URL); await waitFor(p, () => document.querySelectorAll('.card').length > 2);
+  const ids = await p.evaluate(() => S.photos.slice(0, 3).map(x => x.id));
+  await click(p, '#selBtn');
+  for (const i of [0, 1, 2]) await click(p, `.card[data-i="${i}"]`);
+  await sleep(300);
+  await p.select('#selAlbum', String(album));
+  await click(p, '#selMove');
+  await sleep(800);
+  assert((await toasts(p)).some(t => t.startsWith('3 photos moved to')), 'toast');
+  const inAlbum = (await pageApi(p, `/photos?album=${album}`)).photos.map(x => x.id).sort();
+  eq(inAlbum, [...ids].sort(), 'photos in album');
+  assert(!(await visible(p, '#selbar')), 'selection closed');
+  // remove from album
+  await click(p, '#selBtn');
+  await click(p, '.card[data-i="0"]');
+  await p.select('#selAlbum', '0');
+  await click(p, '#selMove');
+  await sleep(800);
+  eq((await pageApi(p, `/photos?album=${album}`)).total, 2, 'one removed from album');
+  await p.close();
+});
+
+test('selection: delete selected photos', async () => {
+  const p = await newPage();
+  await login(p, 'alice', 'alice123');
+  await p.waitForSelector('.card');
+  const before = (await pageApi(p, '/photos')).total;
+  const ids = await p.evaluate(() => S.photos.slice(0, 2).map(x => x.id));
+  await click(p, '#selBtn');
+  await click(p, '.card[data-i="0"]'); await click(p, '.card[data-i="1"]');
+  await click(p, '#selDelete');
+  await sleep(1000);
+  assert((await toasts(p)).some(t => t === '2 photos deleted'), 'toast: ' + (await toasts(p)));
+  eq((await pageApi(p, '/photos')).total, before - 2, 'two fewer photos');
+  for (const id of ids) eq(await p.evaluate(id => fetch('/api/photos/' + id).then(r => r.status), id), 404, `photo ${id} gone`);
+  eq(await cards(p), before - 2, 'grid updated');
+  await p.close();
+});
+
+test('viewer: details panel toggle, EXIF on demand, wheel zoom', async () => {
+  const p = await newPage();
+  await login(p, 'alice', 'alice123');
+  await p.waitForSelector('.card');
+  await click(p, '.card[data-i="0"]');
+  await p.waitForSelector('#lightbox:not(.hidden)');
+  await p.evaluate(() => { localStorage.lbHideInfo = ''; toggleInfo(false); });
+  assert(await visible(p, '#lbInfo'), 'details panel visible');
+  await click(p, '#lbToggle');
+  assert(await p.$eval('#lightbox', e => e.classList.contains('noinfo')), 'panel hidden');
+  await click(p, '#lbToggle');
+  assert(!(await p.$eval('#lightbox', e => e.classList.contains('noinfo'))), 'panel shown again');
+  // EXIF only after the button
+  await p.waitForSelector('#iExif');
+  eq(await p.$eval('#exifBox', e => e.innerHTML), '', 'EXIF hidden by default');
+  await click(p, '#iExif');
+  await waitFor(p, () => document.querySelector('#exifBox').innerHTML.length > 0);
+  // zoom with the mouse wheel
+  await p.waitForFunction(() => document.querySelector('#lbImg').complete);
+  const box = await (await p.$('#lbImg')).boundingBox();
+  await p.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+  for (let i = 0; i < 4; i++) { await p.mouse.wheel({ deltaY: -100 }); await sleep(50); }
+  const scale = await p.evaluate(() => Z.s);
+  assert(scale > 1.5, 'zoomed in, scale=' + scale);
+  await p.keyboard.press('Escape');
+  assert(!(await visible(p, '#lightbox')), 'viewer closed');
+  await p.close();
+});
+
+test('statistics page renders for admin', async () => {
+  const p = await newPage();
+  await login(p, 'admin', 'admin');
+  await click(p, '#nav a[data-v="statistics"]');
+  await p.waitForSelector('.tiles .tile');
+  eq(await text(p, '.head h1'), 'Statistics', 'title');
+  assert((await p.$$eval('.tile', t => t.length)) >= 8, 'tiles');
+  await p.close();
+});
+
+// ======================================================================
+(async () => {
+  await waitForApp();
+  // fixtures: a member account
+  const admin = await apiLogin('admin', 'admin');
+  const r = await api(admin, '/users', { body: { username: 'alice', password: 'alice123' } });
+  if (r.status !== 200 && r.status !== 409) throw new Error('create user: ' + r.status);
+
+  browser = await puppeteer.launch({ args: ['--no-sandbox'] });
+  let failed = 0;
+  for (const t of tests) {
+    const start = Date.now();
+    try {
+      await t.fn();
+      console.log(`  ✓ ${t.name} (${Date.now() - start} ms)`);
+    } catch (e) {
+      failed++;
+      console.log(`  ✗ ${t.name}\n      ${e.message.split('\n')[0]}`);
+    }
+  }
+  await browser.close();
+  console.log(`\n${tests.length - failed} passed, ${failed} failed`);
+  process.exit(failed ? 1 : 0);
+})().catch(e => { console.error(e); process.exit(1); });

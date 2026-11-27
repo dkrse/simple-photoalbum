@@ -41,7 +41,6 @@
         <option value="taken">Date taken (newest)</option><option value="taken_asc">Date taken (oldest)</option>
         <option value="name">Title</option><option value="size">Largest</option><option value="random">Random</option>
       </select>
-      <button class="icon-btn" id="shuffleBtn" title="Shuffle again"></button>
       <button class="icon-btn" id="themeBtn" title="Toggle theme">◑</button>
       <button class="btn primary" id="uploadBtn">＋ Upload</button>
     </header>
@@ -63,7 +62,7 @@
 
 <!-- Modal -->
 <div id="modal" class="modal hidden"><div class="modal-card" id="modalCard"></div></div>
-<div id="selbar" class="selbar hidden"><b id="selCount"></b><button class="btn sm" id="selAll">Select page</button><button class="btn sm primary" id="selExport">⤓ Export ZIP</button><button class="btn sm" id="selCancel">Cancel</button></div>
+<div id="selbar" class="selbar hidden"><b id="selCount"></b><button class="btn sm" id="selAll">Select page</button><span class="selsep"></span><select id="selAlbum" class="select sm" title="Move selected photos to an album"></select><button class="btn sm" id="selMove">Move</button><span class="selsep"></span><button class="btn sm primary" id="selExport">⤓ Export ZIP</button><button class="btn sm danger" id="selDelete">Delete</button><button class="btn sm" id="selCancel">Cancel</button></div>
 <div id="toasts" class="toasts"></div>
 
 <script src="/app.js"></script>

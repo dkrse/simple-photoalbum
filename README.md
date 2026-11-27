@@ -12,6 +12,7 @@ The database holds all metadata, including the original file name and the extens
 | ![EXIF](docs/screenshots/exif.png) **EXIF**: full EXIF, shown on demand | ![Zoom](docs/screenshots/zoom.png) **Zoom**: mouse-wheel zoom and drag to pan, panel hidden |
 | ![Search](docs/screenshots/search.png) **Search** in metadata and EXIF | ![Select](docs/screenshots/select.png) **Selection** for ZIP export |
 | ![Albums](docs/screenshots/albums.png) **Albums** with covers and ZIP export | ![Upload](docs/screenshots/upload.png) **Upload**: drag & drop, HEIC supported |
+| ![Upload progress](docs/screenshots/upload-progress.png) **Upload progress**: one progress ring, the album can be changed during the upload | |
 | ![Statistics](docs/screenshots/statistics.png) **Statistics** (admin only) | ![Users](docs/screenshots/users.png) **Users** (admin only) |
 | ![Settings](docs/screenshots/settings.png) **Settings**: sorting, paging, accent color | ![Password](docs/screenshots/password.png) **Password change** in a dialog |
 | ![Light theme](docs/screenshots/light.png) **Light theme** | ![Login](docs/screenshots/login.png) **Sign in** |
@@ -20,19 +21,20 @@ The database holds all metadata, including the original file name and the extens
 
 ## Features
 
-- **Upload:** drag & drop, several files at once, with a progress bar. Formats: JPG, **HEIC/HEIF (iPhone)**, PNG, WEBP, GIF, TIFF, BMP.
+- **Upload:** drag & drop, several files at once. Progress is shown as one ring with the percentage, the photo count and the data size. The dialog closes when the upload is done. If you change the album during the upload, **all** photos of that upload go to the new album, including the ones already uploaded. Formats: JPG, **HEIC/HEIF (iPhone)**, PNG, WEBP, GIF, TIFF, BMP.
 - **Deduplication:** every file gets a SHA-256 hash, so the same photo cannot be stored twice.
 - **Metadata:** title, description, tags and favorites. Date taken, camera, size and orientation are read from EXIF. The **full EXIF** is stored as JSONB and can be shown on demand.
 - **Search:** searches title, description, tags, file name, camera, date, album, owner and EXIF values.
 - **Albums:** create, rename and delete albums, with a cover image.
 - **ZIP export:** export the current view or search, an album, or selected photos.
+- **Bulk actions on selected photos:** move them to a chosen album (or take them out of an album) in one step, export them as a ZIP, or **delete** them (you are asked to confirm).
 - **Viewer:** full-screen view, arrow keys, mouse-wheel zoom, drag to pan, and a details panel you can hide.
 - **Users:**
   - a default `admin` account is created on first start,
   - the admin adds and deletes users and resets their passwords,
   - every user can change their own password,
   - users see only their own photos, the admin sees all photos.
-- **User settings:** default sort order (including random), photos per page, infinite scroll or numbered pages, and accent color.
+- **User settings:** default sort order (including random, which reshuffles on every page load), photos per page, infinite scroll or numbered pages, and accent color. Changes are **saved automatically**, with no Save button.
 - **Statistics** (admin only): storage and disk use, uploads per month, per-user numbers, cameras, formats, years and tags.
 - Modern responsive UI with dark and light themes.
 
@@ -181,26 +183,48 @@ The database lives in the Docker volume `pgdata`. Database migrations in `migrat
 
 ## Tests
 
+There are two test suites:
+
 ```bash
-docker compose run --rm test
+docker compose run --rm test                 # backend: 37 Rust unit and API tests
+docker compose --profile e2e run --rm e2e    # frontend: 13 browser end-to-end tests
+docker compose --profile e2e rm -sf db-e2e app-e2e   # stop the e2e stack afterwards
 ```
+
+### Backend tests (Rust)
 
 The test container includes libheif, so the HEIC tests run too.
 Every integration test uses `#[sqlx::test]`, which creates and later drops its own temporary database. The `photos` database and your photo files are never touched.
-There are 34 tests: unit tests for EXIF and date parsing, HEIC detection, file names, passwords and disk usage, and API tests for:
+There are 37 tests: unit tests for EXIF and date parsing, HEIC detection, file names, passwords and disk usage, and API tests for:
 
 - authentication and sessions,
 - user management,
 - access isolation between users,
-- upload and duplicates,
+- upload and duplicates, and bulk delete,
 - hash-only file storage without extensions, and migration of the old layout,
 - EXIF and orientation, and HEIC,
 - search,
 - pagination and random order,
 - settings,
-- albums,
+- albums, including moving photos in bulk,
 - ZIP export,
 - statistics.
+
+### Browser end-to-end tests (Puppeteer)
+
+`tests/e2e/run.js` drives the real UI in headless Chrome. It runs in an **isolated stack**: `db-e2e` keeps its database in memory, `app-e2e` is a separate app instance with a temporary photo directory, and `e2e` is the test runner. Your library and the `photos` database are never touched.
+The e2e app uses the `photoalbum-app` image, so after changing the code rebuild it first with `docker compose build app`.
+The images used in the tests are generated in the browser. Every test runs in its own browser context, with separate cookies and storage. The tests cover:
+
+- sign in with a wrong and the right password; members don't see the admin pages,
+- no shuffle button, even with random sort,
+- settings: full-width panels, no Save button, auto-save of sort, paging and page size, refusal of invalid values, and the accent color,
+- upload: the progress ring with no per-file list, the dialog closing by itself, duplicates, and changing the album during an upload (with a slowed-down network),
+- selection: the Select / Unselect toggle, moving to an album and back out, and deleting,
+- viewer: hiding the details panel, EXIF on demand, and mouse-wheel zoom,
+- the statistics page for admins.
+
+A full run takes about 30 s, plus the time to start the stack.
 
 ## Development
 
@@ -208,7 +232,8 @@ The project layout:
 
 ```
 src/main.rs        server: routes, auth, photos, albums, EXIF, export, statistics
-src/tests.rs       test suite
+src/tests.rs       backend test suite
+tests/e2e/run.js   browser end-to-end tests
 scripts/           screenshots.js: regenerates docs/screenshots
 migrations/        SQL migrations (run on startup)
 static/            frontend (vanilla HTML/CSS/JS, no build step)
@@ -240,6 +265,8 @@ All endpoints are under `/api` and use a session cookie.
 | `POST /me/password`, `GET/PUT /me/settings` | Change own password, user preferences |
 | `GET/POST /photos` | List with `q`, `album`, `favorite`, `sort`, `seed`, `page`, `page_size`; upload as multipart (`files`, `album_id`) |
 | `GET/PATCH/DELETE /photos/:id` | Photo metadata |
+| `POST /photos/delete` | Delete several photos: `{ids}`. Users delete only their own photos, admins any |
+| `POST /photos/album` | Put several photos into an album: `{ids, album_id}`, where `0` means no album |
 | `GET /photos/:id/file[?download=1]`, `/thumb`, `/exif` | Original or preview, thumbnail, EXIF |
 | `GET /export` | ZIP of the filtered list (`q`, `album`, `favorite`, `ids`) |
 | `GET/POST /albums`, `PATCH/DELETE /albums/:id` | Albums |

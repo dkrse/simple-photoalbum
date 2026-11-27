@@ -12,7 +12,6 @@ const ICONS = {
   users:'<path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75"/>',
   stats:'<path d="M3 3v18h18"/><path d="M7 16v-4M12 16V8M17 16v-7"/>',
   settings:'<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>',
-  shuffle:'<path d="M16 3h5v5M4 20 21 3M21 16v5h-5M15 15l6 6M4 4l5 5"/>',
   lock:'<rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/>',
   upload:'<path d="M4 14.9A7 7 0 1 1 15.7 8h1.8a4.5 4.5 0 0 1 2.5 8.2"/><path d="M12 12v9M8 16l4-4 4 4"/>',
   folder:'<path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.7-.9l-.8-1.2A2 2 0 0 0 7.9 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/>',
@@ -68,7 +67,7 @@ function start() {
   $('#login').classList.add('hidden'); $('#app').classList.remove('hidden');
   $('#meName').textContent = S.me.username; $('#meRole').textContent = S.me.is_admin ? 'Administrator' : 'Member';
   $('#avatar').textContent = S.me.username[0].toUpperCase();
-  S.settings = S.me.settings; applyAccent(S.settings.accent); S.sort = S.settings.sort; $('#sort').value = S.sort; updateShuffle();
+  S.settings = S.me.settings; applyAccent(S.settings.accent); S.sort = S.settings.sort; $('#sort').value = S.sort;
   go('photos');
 }
 
@@ -138,7 +137,7 @@ function renderPhotos(reset) {
       title = esc(S.album.name); sub = esc(S.album.description) || `${S.album.count} photos · by @${esc(S.album.owner)}`;
       extra = `<button class="btn sm" id="editAlbum">Edit</button><button class="btn sm danger" id="delAlbum">Delete album</button>`;
     }
-    extra = `<div class="actions"><button class="btn sm" id="selBtn">☑ Select</button><button class="btn sm" id="expBtn" title="Export all photos in this view">⤓ Export ZIP</button>${extra}</div>`;
+    extra = `<div class="actions"><button class="btn sm ${S.selecting ? 'primary' : ''}" id="selBtn">${S.selecting ? '✕ Unselect' : '☑ Select'}</button><button class="btn sm" id="expBtn" title="Export all photos in this view">⤓ Export ZIP</button>${extra}</div>`;
     if (S.q) sub = `Results for “${esc(S.q)}”`;
     c.innerHTML = `<div class="head"><div><h1>${title}</h1><p class="muted">${sub} · ${S.total} photo${S.total === 1 ? '' : 's'}</p></div>${extra}</div>
       <div class="grid ${S.selecting ? 'selecting' : ''}" id="grid"></div><div class="pager" id="pager"></div><div class="sentinel" id="sentinel"></div>`;
@@ -186,10 +185,19 @@ function renderPager() {
 }
 
 /* ---------- selection & export ---------- */
-function enterSelect() { S.selecting = true; S.sel.clear(); $('#grid')?.classList.add('selecting'); updateSel(); }
+function selBtnState() { const b = $('#selBtn'); if (!b) return; b.textContent = S.selecting ? '✕ Unselect' : '☑ Select'; b.classList.toggle('primary', S.selecting); }
+function enterSelect() { S.selecting = true; S.sel.clear(); $('#grid')?.classList.add('selecting'); updateSel(); fillSelAlbums(); selBtnState(); }
+async function fillSelAlbums() {
+  const albums = await ensureAlbums().catch(() => []);
+  const label = a => esc(a.name) + (a.owner_id !== S.me.id ? ` (@${esc(a.owner)})` : '');
+  $('#selAlbum').innerHTML = `<option value="" disabled selected>Move to album…</option>
+    ${albums.map(a => `<option value="${a.id}">${label(a)}</option>`).join('')}
+    <option value="0">— Remove from album —</option>`;
+}
 function exitSelect() {
   S.selecting = false; S.sel.clear(); $('#selbar').classList.add('hidden');
   document.querySelectorAll('.card.sel').forEach(c => c.classList.remove('sel')); $('#grid')?.classList.remove('selecting');
+  selBtnState();
 }
 function toggleSel(cd) {
   const id = S.photos[+cd.dataset.i].id;
@@ -198,6 +206,28 @@ function toggleSel(cd) {
 function updateSel() { $('#selbar').classList.remove('hidden'); $('#selCount').textContent = `${S.sel.size} selected`; }
 $('#selCancel').onclick = exitSelect;
 $('#selAll').onclick = () => { document.querySelectorAll('.card').forEach(c => { S.sel.add(S.photos[+c.dataset.i].id); c.classList.add('sel'); }); updateSel(); };
+$('#selMove').onclick = safe(async () => {
+  if (!S.sel.size) return toast('Select some photos first', true);
+  const v = $('#selAlbum').value;
+  if (v === '') return toast('Choose an album first', true);
+  const target = +v, ids = [...S.sel];
+  const r = await api('/photos/album', {body:{ids, album_id:target}});
+  const name = target ? S.albums.find(a => a.id === target)?.name : null;
+  const skipped = ids.length - r.updated;
+  toast(target ? `${r.updated} photo${r.updated === 1 ? '' : 's'} moved to “${name}”` : `${r.updated} photo${r.updated === 1 ? '' : 's'} removed from album`);
+  if (skipped) toast(`${skipped} skipped: photos can only go into their owner's albums`, true);
+  exitSelect();
+  loadPhotos(true);   // e.g. moved out of the album being viewed
+});
+$('#selDelete').onclick = safe(async () => {
+  const n = S.sel.size;
+  if (!n) return toast('Select some photos first', true);
+  if (!confirm(`Delete ${n} selected photo${n === 1 ? '' : 's'} permanently? This cannot be undone.`)) return;
+  const r = await api('/photos/delete', {body:{ids:[...S.sel]}});
+  toast(`${r.deleted} photo${r.deleted === 1 ? '' : 's'} deleted`);
+  if (r.deleted < n) toast(`${n - r.deleted} could not be deleted`, true);
+  exitSelect(); loadPhotos(true); refreshStats();
+});
 $('#selExport').onclick = () => {
   if (!S.sel.size) return toast('Select some photos first', true);
   const p = new URLSearchParams({ids:[...S.sel].join(',')}); exportZip(p);
@@ -400,17 +430,17 @@ const SORT_LABELS = {added:'Newest added', oldest:'Oldest added', taken:'Date ta
 function renderSettings() {
   const st = S.settings;
   $('#content').innerHTML = `<div class="head"><div><h1>Settings</h1><p class="muted">Signed in as @${esc(S.me.username)}</p></div></div>
-    <div class="panel"><h3>Library preferences</h3>
-      <form id="prefForm" style="display:grid;gap:14px;max-width:420px">
+    <div class="panel full"><h3>Library preferences</h3>
+      <form id="prefForm" class="prefs" onsubmit="return false">
         <label>Default sort order<select name="sort">${Object.entries(SORT_LABELS).map(([k, v]) => `<option value="${k}" ${k === st.sort ? 'selected' : ''}>${v}</option>`).join('')}</select></label>
         <label>Photos per page<input name="page_size" type="number" min="1" max="500" value="${st.page_size}"></label>
         <label>Paging<select name="paging">
           <option value="infinite" ${st.paging === 'infinite' ? 'selected' : ''}>Infinite scroll</option>
           <option value="pages" ${st.paging === 'pages' ? 'selected' : ''}>Numbered pages</option></select></label>
-        <button class="btn primary">Save preferences</button>
-      </form></div>
-    <div class="panel"><h3>Security</h3><button class="btn" id="pwBtn">${ico('lock', 16)} Change password</button></div>
-    <div class="panel"><h3>Appearance</h3>
+      </form>
+      <p class="muted hint">Changes are saved automatically.</p></div>
+    <div class="panel full"><h3>Security</h3><button class="btn" id="pwBtn">${ico('lock', 16)} Change password</button></div>
+    <div class="panel full"><h3>Appearance</h3>
       <label style="margin-bottom:10px">Accent color</label>
       <div class="swatches" id="swatches">${Object.entries(ACCENTS).map(([k, [c1, c2, n]]) =>
         `<button class="swatch ${k === st.accent ? 'on' : ''}" data-acc="${k}" title="${n}" style="--c1:${c1};--c2:${c2}"></button>`).join('')}</div>
@@ -423,11 +453,24 @@ function renderSettings() {
     toast(`Accent color: ${ACCENTS[b.dataset.acc][2]}`);
   }));
   $('#pwBtn').onclick = passwordModal;
-  $('#prefForm').onsubmit = safe(async e => {
-    e.preventDefault(); const f = new FormData(e.target);
-    S.settings = await api('/me/settings', {method:'PUT', body:{...S.settings, sort:f.get('sort'), page_size:+f.get('page_size'), paging:f.get('paging')}});
-    S.sort = S.settings.sort; $('#sort').value = S.sort; updateShuffle(); toast('Preferences saved');
-  });
+  // auto-save on every change (number field: on blur / Enter)
+  const form = $('#prefForm');
+  form.onchange = async e => {
+    const f = new FormData(form), size = +f.get('page_size');
+    if (!Number.isInteger(size) || size < 1 || size > 500) {
+      form.page_size.value = S.settings.page_size;
+      return toast('Photos per page must be between 1 and 500', true);
+    }
+    try {
+      S.settings = await api('/me/settings', {method:'PUT', body:{...S.settings, sort:f.get('sort'), page_size:size, paging:f.get('paging')}});
+      if (e.target.name === 'sort') { S.sort = S.settings.sort; $('#sort').value = S.sort; }
+      toast('Saved');
+    } catch (err) {
+      toast(err.message, true);
+      form.sort.value = S.settings.sort; form.page_size.value = S.settings.page_size; form.paging.value = S.settings.paging;
+    }
+  };
+  form.page_size.onkeydown = e => { if (e.key === 'Enter') e.target.blur(); };
 }
 function passwordModal() {
   openModal(`<h2>Change password</h2>
@@ -496,50 +539,80 @@ async function uploadModal(initial) {
   openModal(`<h2>Upload photos</h2>
     <div class="drop" id="drop"><div class="big">${ico('upload', 44)}</div><b>Drop images here</b><p class="muted">or click to browse · JPG, HEIC, PNG, WEBP, GIF, TIFF, BMP</p>
       <input type="file" id="fileIn" multiple accept="image/*,.heic,.heif" hidden></div>
+    <div class="upring hidden" id="upring">
+      <svg viewBox="0 0 120 120" width="170" height="170">
+        <defs><linearGradient id="rg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="var(--accent)"/><stop offset="1" stop-color="var(--accent2)"/></linearGradient></defs>
+        <circle cx="60" cy="60" r="52" class="track-c"/>
+        <circle cx="60" cy="60" r="52" class="prog-c" id="ringProg" stroke="url(#rg)"/>
+      </svg>
+      <div class="ring-txt"><b id="ringPct">0%</b><small id="ringCount"></small></div>
+      <p class="muted" id="ringBytes"></p>
+    </div>
     <label>Add to album<select id="upAlbum"><option value="0">— None —</option>
       ${albums.map(a => `<option value="${a.id}" ${a.id === def ? 'selected' : ''}>${esc(a.name)}</option>`).join('')}</select></label>
-    <div class="uplist" id="uplist"></div>
-    <div class="actions" style="justify-content:flex-end"><button class="btn" data-close>Close</button></div>`);
+    <div class="actions" style="justify-content:flex-end" id="upActions"><button class="btn" data-close>Close</button></div>`);
   const drop = $('#drop'), inp = $('#fileIn');
   drop.onclick = () => inp.click();
   inp.onchange = () => uploadFiles([...inp.files]);
   drop.ondragover = e => { e.preventDefault(); drop.classList.add('over'); };
   drop.ondragleave = () => drop.classList.remove('over');
   drop.ondrop = e => { e.preventDefault(); drop.classList.remove('over'); uploadFiles([...e.dataTransfer.files]); };
+  // changing the album during an upload moves everything uploaded so far, the rest goes there directly
+  $('#upAlbum').onchange = () => { if (S.uploading) syncAlbum(); };
   if (initial?.length) uploadFiles(initial);
 }
-function uploadOne(file, album, row) {
+const RING = 2 * Math.PI * 52;
+function setRing(frac, done, total, bytes, totalBytes) {
+  const pct = Math.min(100, Math.floor(frac * 100));
+  $('#ringProg').style.strokeDashoffset = RING * (1 - Math.min(1, frac));
+  $('#ringPct').textContent = pct + '%';
+  $('#ringCount').textContent = `${done} / ${total} photos`;
+  $('#ringBytes').textContent = `${fmtSize(bytes)} of ${fmtSize(totalBytes)}`;
+}
+function uploadOne(file, album, onProgress) {
   return new Promise(res => {
     const fd = new FormData(); fd.append('album_id', album); fd.append('files', file);
     const x = new XMLHttpRequest(); x.open('POST', '/api/photos');
-    x.upload.onprogress = e => { if (e.lengthComputable) row.querySelector('i').style.width = (e.loaded / e.total * 100) + '%'; };
+    x.upload.onprogress = e => { if (e.lengthComputable) onProgress(e.loaded / e.total); };
     x.onload = () => { let d; try { d = JSON.parse(x.responseText); } catch { d = {error:x.statusText}; } res({ok:x.status < 300, d}); };
     x.onerror = () => res({ok:false, d:{error:'Network error'}});
     x.send(fd);
   });
 }
+/** uploaded photo id -> album it was stored in; moves all of them to the album selected now */
+const UP = { placed: new Map() };
+async function syncAlbum() {
+  const target = +$('#upAlbum').value;
+  const ids = [...UP.placed].filter(([, a]) => a !== target).map(([id]) => id);
+  if (!ids.length) return;
+  await api('/photos/album', {body:{ids, album_id:target}});
+  ids.forEach(id => UP.placed.set(id, target));
+}
 async function uploadFiles(files) {
   files = files.filter(f => f.type.startsWith('image/') || /\.(jpe?g|png|gif|webp|tiff?|bmp|hei[cf])$/i.test(f.name));
-  if (!files.length) return;
-  const list = $('#uplist'), album = $('#upAlbum').value;
-  S.uploading = true; let ok = 0, dup = 0, bad = 0;
-  for (const f of files) {
-    const row = document.createElement('div'); row.className = 'uprow';
-    row.innerHTML = `<span>${esc(f.name)} <span class="muted">${fmtSize(f.size)}</span></span><span class="st muted">…</span><div class="bar"><i></i></div>`;
-    list.prepend(row);
-    const {ok:k, d} = await uploadOne(f, album, row), st = row.querySelector('.st');
-    if (!k) { st.className = 'st bad'; st.textContent = d.error; bad++; }
-    else if (d.uploaded.length) { st.className = 'st ok'; st.textContent = '✓ Uploaded'; ok++; }
-    else if (d.duplicates.length) { st.className = 'st warn'; st.textContent = '⧉ Duplicate' + (d.duplicates[0].owner ? ` (@${d.duplicates[0].owner})` : ''); dup++; }
-    else { st.className = 'st bad'; st.textContent = d.errors[0]?.error || 'Error'; bad++; }
+  if (!files.length || S.uploading) return;
+  S.uploading = true; UP.placed.clear();
+  $('#drop').classList.add('hidden'); $('#upring').classList.remove('hidden'); $('#upActions').classList.add('hidden');
+  const totalBytes = files.reduce((n, f) => n + f.size, 0) || 1;
+  let doneBytes = 0, ok = 0, dup = 0, bad = 0; const problems = [];
+  setRing(0, 0, files.length, 0, totalBytes);
+  for (const [i, f] of files.entries()) {
+    const album = +$('#upAlbum').value;
+    const {ok:k, d} = await uploadOne(f, album, frac => setRing((doneBytes + f.size * frac) / totalBytes, i, files.length, doneBytes + f.size * frac, totalBytes));
+    doneBytes += f.size;
+    if (k && d.uploaded.length) { ok++; UP.placed.set(d.uploaded[0], album); }
+    else if (k && d.duplicates.length) { dup++; problems.push(`${f.name}: duplicate` + (d.duplicates[0].owner ? ` (@${d.duplicates[0].owner})` : '')); }
+    else { bad++; problems.push(`${f.name}: ${d.error || d.errors?.[0]?.error || 'error'}`); }
+    setRing(doneBytes / totalBytes, i + 1, files.length, doneBytes, totalBytes);
   }
+  try { await syncAlbum(); } catch (e) { toast(e.message, true); }   // album may have changed at the very end
+  await new Promise(r => setTimeout(r, 400));                         // let the ring reach 100 %
   S.uploading = false;
-  const problems = [...list.querySelectorAll('.uprow')].filter(r => !r.querySelector('.st.ok'))
-    .map(r => `${r.firstElementChild.firstChild.textContent.trim()}: ${r.querySelector('.st').textContent}`);
   closeModal();
   toast(`${ok} uploaded${dup ? `, ${dup} duplicates skipped` : ''}${bad ? `, ${bad} failed` : ''}`, bad > 0);
   problems.slice(0, 5).forEach(m => toast(m, true));
-  if (ok && ['photos','album','favorites'].includes(S.view)) loadPhotos(true);
+  if (problems.length > 5) toast(`…and ${problems.length - 5} more`, true);
+  if (ok) { if (['photos','album','favorites'].includes(S.view)) loadPhotos(true); else if (S.view === 'albums') renderAlbums(); }
   refreshStats();
 }
 $('#uploadBtn').onclick = () => uploadModal();
@@ -553,11 +626,8 @@ document.addEventListener('drop', e => {
 let st;
 function doSearch() { S.q = $('#search').value.trim(); if (!['photos','favorites','album'].includes(S.view)) go('photos'); else loadPhotos(true); }
 $('#search').oninput = () => { clearTimeout(st); st = setTimeout(doSearch, 300); };
-$('#shuffleBtn').innerHTML = ico('shuffle');
 if (matchMedia('(max-width:900px)').matches) $('#search').placeholder = 'Search…';
-function updateShuffle() { $('#shuffleBtn').classList.toggle('hidden', S.sort !== 'random'); }
-$('#shuffleBtn').onclick = () => { S.seed = Math.random().toString(36).slice(2); loadPhotos(true); };
-$('#sort').onchange = e => { S.sort = e.target.value; updateShuffle(); if (['photos','favorites','album'].includes(S.view)) loadPhotos(true); };
+$('#sort').onchange = e => { S.sort = e.target.value; if (['photos','favorites','album'].includes(S.view)) loadPhotos(true); };
 function toggleTheme() { const t = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark'; document.documentElement.dataset.theme = t; localStorage.theme = t; }
 $('#themeBtn').onclick = toggleTheme;
 $('#menuBtn').onclick = () => $('.sidebar').classList.toggle('open');

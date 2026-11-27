@@ -587,6 +587,50 @@ async fn update_photo(State(st): State<AppState>, user: User, Path(id): Path<i32
     Ok(Json(fetch_photo(&st, &user, id).await?))
 }
 
+#[derive(Deserialize)]
+struct MoveReq {
+    ids: Vec<i32>,
+    /// 0 = remove from album
+    album_id: i32,
+}
+
+/// Put several photos into one album (or none). Used when the album is changed during an upload.
+async fn move_to_album(State(st): State<AppState>, user: User, Json(b): Json<MoveReq>) -> R<Json<Value>> {
+    let r = if b.album_id == 0 {
+        sqlx::query("UPDATE photos SET album_id = NULL WHERE id = ANY($1) AND (owner_id = $2 OR $3)")
+            .bind(&b.ids).bind(user.id).bind(user.is_admin)
+            .execute(&st.db).await?
+    } else {
+        // only photos of the album's owner can go into it; non-admins only to their own albums
+        let owner: Option<(i32,)> = sqlx::query_as("SELECT owner_id FROM albums WHERE id = $1 AND (owner_id = $2 OR $3)")
+            .bind(b.album_id).bind(user.id).bind(user.is_admin)
+            .fetch_optional(&st.db).await?;
+        let (owner,) = owner.ok_or_else(|| bad("Album not found or belongs to another user"))?;
+        sqlx::query("UPDATE photos SET album_id = $1 WHERE id = ANY($2) AND owner_id = $3")
+            .bind(b.album_id).bind(&b.ids).bind(owner)
+            .execute(&st.db).await?
+    };
+    Ok(Json(json!({ "updated": r.rows_affected() })))
+}
+
+#[derive(Deserialize)]
+struct IdsReq {
+    ids: Vec<i32>,
+}
+
+/// Delete several photos at once (selection). Users delete only their own photos; admins any.
+async fn delete_photos(State(st): State<AppState>, user: User, Json(b): Json<IdsReq>) -> R<Json<Value>> {
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "DELETE FROM photos WHERE id = ANY($1) AND (owner_id = $2 OR $3) RETURNING stored_name, sha256",
+    )
+    .bind(&b.ids).bind(user.id).bind(user.is_admin)
+    .fetch_all(&st.db).await?;
+    for (stored, hash) in &rows {
+        remove_files(&st, stored, hash).await;
+    }
+    Ok(Json(json!({ "deleted": rows.len() })))
+}
+
 async fn remove_files(st: &AppState, stored: &str, hash: &str) {
     let _ = tokio::fs::remove_file(st.dir.join(stored)).await;
     let _ = tokio::fs::remove_file(thumb_path(&st.dir, hash)).await;
@@ -1070,6 +1114,8 @@ fn build_app(st: AppState) -> Router {
         .route("/users/:id", axum::routing::delete(delete_user))
         .route("/users/:id/password", post(set_user_password))
         .route("/photos", get(list_photos).post(upload))
+        .route("/photos/album", post(move_to_album))
+        .route("/photos/delete", post(delete_photos))
         .route("/photos/:id", get(get_photo).patch(update_photo).delete(delete_photo))
         .route("/photos/:id/file", get(photo_file))
         .route("/photos/:id/thumb", get(photo_thumb))

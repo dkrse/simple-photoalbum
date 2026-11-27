@@ -52,6 +52,49 @@ services:
       - test-target:/target
     command: ["cargo", "test", "--", "--test-threads=4"]
 
+  # ---- browser end-to-end tests: docker compose --profile e2e run --rm e2e ----
+  # isolated stack: throwaway database (in memory) + own app instance + temp photo dir
+  db-e2e:
+    image: postgres:16-alpine
+    profiles: ["e2e"]
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: e2e
+      POSTGRES_DB: photos
+    tmpfs:
+      - /var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d photos"]
+      interval: 2s
+      retries: 20
+
+  app-e2e:
+    build: .
+    image: photoalbum-app
+    profiles: ["e2e"]
+    depends_on:
+      db-e2e:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgres://postgres:e2e@db-e2e:5432/photos
+      PHOTO_DIR: /tmp/photos
+      ADMIN_PASSWORD: admin
+      BIND: 0.0.0.0:5104
+    tmpfs:
+      - /tmp
+
+  e2e:
+    image: ghcr.io/puppeteer/puppeteer:latest
+    profiles: ["e2e"]
+    depends_on:
+      - app-e2e
+    environment:
+      APP_URL: http://app-e2e:5104/
+      NODE_PATH: /home/pptruser/node_modules
+    volumes:
+      - ./tests/e2e:/e2e:ro
+    command: ["node", "/e2e/run.js"]
+
 volumes:
   pgdata:
   cargo-registry:
