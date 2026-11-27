@@ -41,9 +41,11 @@
         <option value="taken">Date taken (newest)</option><option value="taken_asc">Date taken (oldest)</option>
         <option value="name">Title</option><option value="size">Largest</option><option value="random">Random</option>
       </select>
+      <button class="btn filter-btn" id="filterBtn" title="Filters">Filters<span class="badge-n hidden" id="filterCount"></span></button>
       <button class="icon-btn" id="themeBtn" title="Toggle theme">◑</button>
       <button class="btn primary" id="uploadBtn">＋ Upload</button>
     </header>
+    <div class="filters hidden" id="filters"></div>
     <div class="content" id="content"></div>
   </main>
 </div>

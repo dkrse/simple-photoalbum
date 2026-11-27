@@ -298,6 +298,11 @@ struct Photo {
     camera_model: Option<String>,
     favorite: bool,
     uploaded_at: DateTime<Utc>,
+    lat: Option<f64>,
+    lon: Option<f64>,
+    /// path on disk (internal, not sent to the browser)
+    #[serde(skip_serializing)]
+    stored_name: String,
     /// extra clockwise rotation chosen by the user (0/90/180/270)
     rotation: i16,
 }
@@ -305,7 +310,7 @@ struct Photo {
 const PHOTO_FROM: &str = " FROM photos p JOIN users u ON u.id = p.owner_id LEFT JOIN albums a ON a.id = p.album_id WHERE TRUE";
 const PHOTO_SELECT: &str = "SELECT p.id, p.owner_id, u.username AS owner, p.album_id, a.name AS album_name, p.sha256,
     p.original_name, p.ext, p.mime, p.size_bytes, p.width, p.height, p.title, p.description, p.tags, p.taken_at,
-    p.camera_make, p.camera_model, p.favorite, p.uploaded_at, p.rotation
+    p.camera_make, p.camera_model, p.favorite, p.uploaded_at, p.rotation, p.lat, p.lon, p.stored_name
     FROM photos p JOIN users u ON u.id = p.owner_id LEFT JOIN albums a ON a.id = p.album_id WHERE TRUE";
 
 const SORTS: &[&str] = &["added", "oldest", "taken", "taken_asc", "name", "size", "random"];
@@ -321,6 +326,16 @@ struct ListQ {
     seed: Option<String>,
     /// comma separated photo ids (used by export)
     ids: Option<String>,
+    // ---- advanced filters ----
+    /// date taken (or uploaded, if unknown) from / to, inclusive, YYYY-MM-DD
+    from: Option<String>,
+    to: Option<String>,
+    /// "Make Model" as shown in the facets, or "Unknown"
+    camera: Option<String>,
+    mime: Option<String>,
+    no_album: Option<bool>,
+    untagged: Option<bool>,
+    has_gps: Option<bool>,
 }
 
 fn push_filters(qb: &mut QueryBuilder<'_, sqlx::Postgres>, user: &User, q: &ListQ) {
@@ -337,15 +352,31 @@ fn push_filters(qb: &mut QueryBuilder<'_, sqlx::Postgres>, user: &User, q: &List
         let v: Vec<i32> = ids.split(',').filter_map(|s| s.trim().parse().ok()).collect();
         qb.push(" AND p.id = ANY(").push_bind(v).push(")");
     }
+    let day = |s: &Option<String>| s.as_deref().and_then(|d| chrono::NaiveDate::parse_from_str(d.trim(), "%Y-%m-%d").ok());
+    if let Some(d) = day(&q.from) {
+        qb.push(" AND COALESCE(p.taken_at, p.uploaded_at) >= ").push_bind(d.and_hms_opt(0, 0, 0).unwrap().and_utc());
+    }
+    if let Some(d) = day(&q.to) {
+        qb.push(" AND COALESCE(p.taken_at, p.uploaded_at) < ").push_bind((d + chrono::Duration::days(1)).and_hms_opt(0, 0, 0).unwrap().and_utc());
+    }
+    if let Some(c) = q.camera.as_deref().filter(|c| !c.is_empty()) {
+        qb.push(" AND COALESCE(NULLIF(trim(concat_ws(' ', p.camera_make, p.camera_model)), ''), 'Unknown') = ").push_bind(c.to_string());
+    }
+    if let Some(m) = q.mime.as_deref().filter(|m| !m.is_empty()) {
+        qb.push(" AND p.mime = ").push_bind(m.to_string());
+    }
+    if q.no_album == Some(true) { qb.push(" AND p.album_id IS NULL"); }
+    if q.untagged == Some(true) { qb.push(" AND cardinality(p.tags) = 0"); }
+    if q.has_gps == Some(true) { qb.push(" AND p.lat IS NOT NULL AND p.lon IS NOT NULL"); }
     if let Some(s) = &q.q {
         for term in s.split_whitespace().take(10) {
             let pat = format!("%{}%", term.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"));
-            qb.push(
-                " AND concat_ws(' ', p.title, p.description, p.original_name, p.camera_make, p.camera_model,
-                  array_to_string(p.tags, ' '), u.username, a.name, to_char(p.taken_at, 'YYYY-MM-DD'), p.mime,
-                  (SELECT string_agg(value, ' ') FROM jsonb_each_text(p.exif))) ILIKE ",
-            )
-            .push_bind(pat);
+            // photo fields + EXIF values are precomputed in photos.search_text (trigger, trigram index);
+            // owner name and album name come from the joined tables
+            qb.push(" AND (p.search_text ILIKE ").push_bind(pat.clone())
+                .push(" OR u.username ILIKE ").push_bind(pat.clone())
+                .push(" OR a.name ILIKE ").push_bind(pat)
+                .push(")");
         }
     }
 }
@@ -385,6 +416,50 @@ async fn list_photos(State(st): State<AppState>, user: User, Query(q): Query<Lis
                     "pages": (total + size - 1) / size })))
 }
 
+/// Values for the filter panel (only the user's own photos; admin: all).
+async fn photo_facets(State(st): State<AppState>, user: User) -> R<Json<Value>> {
+    let cameras: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT COALESCE(NULLIF(trim(concat_ws(' ', camera_make, camera_model)), ''), 'Unknown'), count(*)
+         FROM photos WHERE owner_id = $1 OR $2 GROUP BY 1 ORDER BY 2 DESC, 1")
+        .bind(user.id).bind(user.is_admin).fetch_all(&st.db).await?;
+    let formats: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT mime, count(*) FROM photos WHERE owner_id = $1 OR $2 GROUP BY 1 ORDER BY 2 DESC")
+        .bind(user.id).bind(user.is_admin).fetch_all(&st.db).await?;
+    let (first, last, gps): (Option<DateTime<Utc>>, Option<DateTime<Utc>>, i64) = sqlx::query_as(
+        "SELECT min(COALESCE(taken_at, uploaded_at)), max(COALESCE(taken_at, uploaded_at)), count(*) FILTER (WHERE lat IS NOT NULL)
+         FROM photos WHERE owner_id = $1 OR $2")
+        .bind(user.id).bind(user.is_admin).fetch_one(&st.db).await?;
+    Ok(Json(json!({
+        "cameras": cameras.into_iter().map(|(n, c)| json!({"name": n, "photos": c})).collect::<Vec<_>>(),
+        "formats": formats.into_iter().map(|(m, c)| json!({"mime": m, "photos": c})).collect::<Vec<_>>(),
+        "first": first, "last": last, "with_gps": gps,
+    })))
+}
+
+/// Photo counts per month of the date taken (newest first), for the timeline scrubber.
+async fn photo_timeline(State(st): State<AppState>, user: User, Query(q): Query<ListQ>) -> R<Json<Value>> {
+    let mut qb = QueryBuilder::new(format!(
+        "SELECT to_char(date_trunc('month', COALESCE(p.taken_at, p.uploaded_at) AT TIME ZONE 'UTC'), 'YYYY-MM') AS m, count(*){PHOTO_FROM}"));
+    push_filters(&mut qb, &user, &q);
+    qb.push(" GROUP BY 1 ORDER BY 1 DESC");
+    let rows: Vec<(String, i64)> = qb.build_query_as().fetch_all(&st.db).await?;
+    Ok(Json(json!(rows.into_iter().map(|(m, c)| json!({"month": m, "photos": c})).collect::<Vec<_>>())))
+}
+
+const MAP_LIMIT: i64 = 5000;
+
+/// Photos with GPS coordinates for the map (same filters as the list).
+async fn photo_map(State(st): State<AppState>, user: User, Query(q): Query<ListQ>) -> R<Json<Value>> {
+    let mut qb = QueryBuilder::new(PHOTO_SELECT);
+    push_filters(&mut qb, &user, &q);
+    qb.push(" AND p.lat IS NOT NULL AND p.lon IS NOT NULL ORDER BY COALESCE(p.taken_at, p.uploaded_at) DESC, p.id DESC LIMIT ")
+        .push_bind(MAP_LIMIT + 1);
+    let mut rows = qb.build_query_as::<Photo>().fetch_all(&st.db).await?;
+    let truncated = rows.len() as i64 > MAP_LIMIT;
+    rows.truncate(MAP_LIMIT as usize);
+    Ok(Json(json!({ "photos": rows, "truncated": truncated })))
+}
+
 // ---------- settings ----------
 #[derive(Serialize, Deserialize, sqlx::FromRow)]
 struct Settings {
@@ -401,7 +476,11 @@ struct Settings {
     /// show the time bar at the bottom of the slideshow
     #[serde(default = "default_true")]
     slideshow_progress: bool,
+    /// "online": OpenStreetMap tiles; "offline": only the built-in map, no requests to the internet
+    #[serde(default = "default_map_mode")]
+    map_mode: String,
 }
+fn default_map_mode() -> String { "online".into() }
 fn default_true() -> bool { true }
 fn default_accent() -> String { "violet".into() }
 fn default_effect() -> String { "fade".into() }
@@ -410,7 +489,7 @@ const EFFECTS: &[&str] = &["fade", "slide", "zoom", "kenburns", "none"];
 const ACCENTS: &[&str] = &["violet", "blue", "cyan", "teal", "green", "amber", "orange", "rose", "red", "slate"];
 
 async fn load_settings(st: &AppState, id: i32) -> R<Settings> {
-    Ok(sqlx::query_as("SELECT sort, page_size, paging, accent, slideshow_effect, slideshow_interval, slideshow_progress FROM users WHERE id = $1").bind(id).fetch_one(&st.db).await?)
+    Ok(sqlx::query_as("SELECT sort, page_size, paging, accent, slideshow_effect, slideshow_interval, slideshow_progress, map_mode FROM users WHERE id = $1").bind(id).fetch_one(&st.db).await?)
 }
 
 async fn get_settings(State(st): State<AppState>, user: User) -> R<Json<Settings>> {
@@ -433,15 +512,18 @@ async fn put_settings(State(st): State<AppState>, user: User, Json(b): Json<Sett
     if !EFFECTS.contains(&b.slideshow_effect.as_str()) {
         return Err(bad("Invalid slideshow animation"));
     }
+    if b.map_mode != "online" && b.map_mode != "offline" {
+        return Err(bad("Map must be online or offline"));
+    }
     if !(1..=120).contains(&b.slideshow_interval) {
         return Err(bad("Slideshow interval must be between 1 and 120 seconds"));
     }
     sqlx::query(
         "UPDATE users SET sort = $1, page_size = $2, paging = $3, accent = $4, slideshow_effect = $5, slideshow_interval = $6,
-         slideshow_progress = $7 WHERE id = $8",
+         slideshow_progress = $7, map_mode = $9 WHERE id = $8",
     )
         .bind(&b.sort).bind(b.page_size).bind(&b.paging).bind(&b.accent)
-        .bind(&b.slideshow_effect).bind(b.slideshow_interval).bind(b.slideshow_progress).bind(user.id)
+        .bind(&b.slideshow_effect).bind(b.slideshow_interval).bind(b.slideshow_progress).bind(user.id).bind(&b.map_mode)
         .execute(&st.db).await?;
     Ok(Json(b))
 }
@@ -491,7 +573,11 @@ async fn backfill_exif(st: AppState) {
         tracing::info!("Backfilling EXIF for {} photos", rows.len());
     }
     for (id, stored) in rows {
-        let data = tokio::fs::read(st.dir.join(&stored)).await.unwrap_or_default();
+        // a failed read (disk not ready, I/O error) must not store an empty EXIF for good: try again next start
+        let data = match tokio::fs::read(st.dir.join(&stored)).await {
+            Ok(d) => d,
+            Err(e) => { tracing::warn!("exif backfill: cannot read photo {id}: {e}"); continue; }
+        };
         let v = tokio::task::spawn_blocking(move || exif_to_json(&data)).await.unwrap_or_else(|_| json!({}));
         let _ = sqlx::query("UPDATE photos SET exif = $1 WHERE id = $2").bind(v).bind(id).execute(&st.db).await;
     }
@@ -507,6 +593,13 @@ async fn backfill_exif(st: AppState) {
 }
 
 // ---------- zip export ----------
+fn human_bytes(b: i64) -> String {
+    let (mut v, mut u) = (b as f64, 0);
+    let units = ["B", "KB", "MB", "GB", "TB"];
+    while v >= 1024.0 && u < units.len() - 1 { v /= 1024.0; u += 1; }
+    format!("{v:.1} {}", units[u])
+}
+
 fn safe_name(s: &str) -> String {
     let n: String = s.chars().map(|c| if c.is_control() || "/\\:*?\"<>|".contains(c) { '_' } else { c }).collect();
     let n = n.trim().trim_start_matches('.').to_string();
@@ -526,8 +619,23 @@ async fn export_zip(State(st): State<AppState>, user: User, Query(q): Query<List
         Some(_) => rows[0].5.clone().map(|n| safe_name(&n)).unwrap_or_else(|| "album".into()),
         None => format!("photos-{}", Utc::now().format("%Y%m%d-%H%M")),
     };
-    let tmp_dir = st.dir.join(".tmp");
+    // the ZIP is assembled in the system temp dir (EXPORT_TMP_DIR), not on the photo disk:
+    // no writes to the HDD and no doubling of the space there
+    let tmp_dir = std::env::var("EXPORT_TMP_DIR").map(PathBuf::from).unwrap_or_else(|_| std::env::temp_dir());
     tokio::fs::create_dir_all(&tmp_dir).await?;
+    let need: i64 = {
+        let mut qb = QueryBuilder::new(format!("SELECT COALESCE(sum(p.size_bytes), 0)::BIGINT{PHOTO_FROM}"));
+        push_filters(&mut qb, &user, &q);
+        qb.build_query_as::<(i64,)>().fetch_one(&st.db).await?.0
+    };
+    let free = { let d = tmp_dir.clone(); tokio::task::spawn_blocking(move || disk_usage(&d)).await.ok().flatten().map(|(_, f)| f) };
+    if let Some(free) = free {
+        if need + need / 20 + 64 * 1024 * 1024 > free {
+            return Err(err(StatusCode::INSUFFICIENT_STORAGE, &format!(
+                "Not enough temporary space for this export ({} needed). Export fewer photos (e.g. one album or a selection).",
+                human_bytes(need))));
+        }
+    }
     let tmp = tmp_dir.join(format!("{}.zip", hex::encode(rand::random::<[u8; 12]>())));
     let (dir, tmp2, multi_owner) = (st.dir.clone(), tmp.clone(), user.is_admin && q.album.is_none());
 
@@ -611,8 +719,10 @@ struct UpdatePhoto {
 
 async fn update_photo(State(st): State<AppState>, user: User, Path(id): Path<i32>, Json(b): Json<UpdatePhoto>) -> R<Json<Photo>> {
     let p = fetch_photo(&st, &user, id).await?;
-    if let Some(r) = b.rotation {
-        apply_rotation(&st, &p, r).await?;
+    // validate everything first, then store all fields (incl. rotation) in ONE statement:
+    // a failing check can never leave the rotation saved while the client thinks it wasn't
+    if b.rotation.is_some_and(|r| ![0, 90, 180, 270].contains(&r)) {
+        return Err(bad("Rotation must be 0, 90, 180 or 270"));
     }
     let album = match b.album_id {
         None => p.album_id,
@@ -628,16 +738,19 @@ async fn update_photo(State(st): State<AppState>, user: User, Path(id): Path<i32
         v.dedup();
         v
     });
-    sqlx::query(
-        "UPDATE photos SET title = COALESCE($1, title), description = COALESCE($2, description),
-         tags = COALESCE($3, tags), album_id = $4, favorite = COALESCE($5, favorite) WHERE id = $6",
-    )
+    sqlx::query(&format!(
+        "UPDATE photos SET {}, title = COALESCE($4, title), description = COALESCE($5, description),
+         tags = COALESCE($6, tags), album_id = $7, favorite = COALESCE($8, favorite) WHERE id = $2",
+        ROTATE_SET
+    ))
+    .bind(b.rotation)
+    .bind(id)
+    .bind(None::<i16>)
     .bind(b.title.map(|s| s.trim().to_string()))
     .bind(b.description)
     .bind(tags)
     .bind(album)
     .bind(b.favorite)
-    .bind(id)
     .execute(&st.db)
     .await?;
     Ok(Json(fetch_photo(&st, &user, id).await?))
@@ -739,8 +852,7 @@ async fn send_file(path: &std::path::Path, mime: &str, etag: &str, headers: &axu
 
 async fn photo_file(State(st): State<AppState>, user: User, Path(id): Path<i32>, Query(fq): Query<FileQ>, headers: axum::http::HeaderMap) -> R<Response> {
     let p = fetch_photo(&st, &user, id).await?;
-    let (stored,): (String,) = sqlx::query_as("SELECT stored_name FROM photos WHERE id = $1")
-        .bind(id).fetch_optional(&st.db).await?.ok_or_else(not_found)?;
+    let stored = p.stored_name.clone();
     let download = fq.download == Some(1);
     // browsers can't show HEIC: serve the JPEG preview for viewing, the original for download
     let (path, mime, tag) = if p.mime == "image/heic" && !download {
@@ -801,35 +913,27 @@ struct RotateReq {
     degrees: i16,
 }
 
-/// Rotate a photo for display (metadata only, see `apply_rotation`).
+/// Rotate a photo for display by a relative turn (metadata only, see `ROTATE_SET`).
 async fn rotate_photo(State(st): State<AppState>, user: User, Path(id): Path<i32>, Json(b): Json<RotateReq>) -> R<Json<Photo>> {
-    if ![90, -90, 180, 270].contains(&b.degrees) {
+    if ![90, -90, 180, 270].contains(&b.degrees) {   // relative turn
         return Err(bad("Rotation must be 90, -90 or 180 degrees"));
     }
-    let p = fetch_photo(&st, &user, id).await?;
-    apply_rotation(&st, &p, (p.rotation + b.degrees).rem_euclid(360)).await?;
+    fetch_photo(&st, &user, id).await?;
+    // relative turn computed by the database from the stored value: two quick turns can't lose one
+    sqlx::query(&format!("UPDATE photos SET {ROTATE_SET} WHERE id = $2"))
+        .bind(None::<i16>).bind(id).bind(b.degrees)
+        .execute(&st.db).await?;
     Ok(Json(fetch_photo(&st, &user, id).await?))
 }
 
-/// Sets the absolute rotation (0/90/180/270). Metadata only: rotation and the displayed width/height
-/// are stored in the database; files are never changed or re-encoded. The browser turns the image
-/// with CSS, so serving a rotated photo costs exactly as much as an unrotated one.
-/// Used by `PATCH` (Save changes) and `POST /rotate`.
-async fn apply_rotation(st: &AppState, p: &Photo, new: i16) -> R<()> {
-    if ![0, 90, 180, 270].contains(&new) {
-        return Err(bad("Rotation must be 0, 90, 180 or 270"));
-    }
-    if new == p.rotation {
-        return Ok(());
-    }
-    let id = p.id;
-    // quarter turns swap the displayed width and height
-    let swap = (new - p.rotation).rem_euclid(180) == 90;
-    sqlx::query("UPDATE photos SET rotation = $1, width = CASE WHEN $2 THEN height ELSE width END,
-                 height = CASE WHEN $2 THEN width ELSE height END WHERE id = $3")
-        .bind(new).bind(swap).bind(id).execute(&st.db).await?;
-    Ok(())
-}
+/// SET clause for rotation. `$1` = new absolute rotation (or NULL), `$3` = relative turn (or NULL).
+/// Width/height are swapped when the turn is a quarter, computed from the STORED rotation in the
+/// same statement, so concurrent saves can never leave the dimensions out of step.
+/// Metadata only: files are never changed; the browser turns the image with CSS.
+const ROTATE_SET: &str = "
+    rotation = COALESCE($1::smallint, ((rotation + COALESCE($3::smallint, 0)) % 360 + 360) % 360),
+    width  = CASE WHEN ((COALESCE($1::smallint, rotation + COALESCE($3::smallint, 0)) - rotation) % 180 + 180) % 180 = 90 THEN height ELSE width END,
+    height = CASE WHEN ((COALESCE($1::smallint, rotation + COALESCE($3::smallint, 0)) - rotation) % 180 + 180) % 180 = 90 THEN width ELSE height END";
 
 fn thumb_path(dir: &std::path::Path, hash: &str) -> PathBuf {
     dir.join(".thumbs").join(hash)
@@ -1069,7 +1173,7 @@ async fn admin_stats(State(st): State<AppState>, user: User) -> R<Json<Value>> {
     let db = &st.db;
     let (photos, bytes, favs, with_gps, with_exif): (i64, i64, i64, i64, i64) = sqlx::query_as(
         "SELECT count(*), COALESCE(sum(size_bytes),0)::BIGINT, count(*) FILTER (WHERE favorite),
-                count(*) FILTER (WHERE exif ? 'GPSLatitude'), count(*) FILTER (WHERE exif IS NOT NULL AND exif <> '{}')
+                count(*) FILTER (WHERE lat IS NOT NULL AND lon IS NOT NULL), count(*) FILTER (WHERE exif IS NOT NULL AND exif <> '{}')
          FROM photos").fetch_one(db).await?;
     let (users,): (i64,) = sqlx::query_as("SELECT count(*) FROM users").fetch_one(db).await?;
     let (albums,): (i64,) = sqlx::query_as("SELECT count(*) FROM albums").fetch_one(db).await?;
@@ -1080,9 +1184,12 @@ async fn admin_stats(State(st): State<AppState>, user: User) -> R<Json<Value>> {
                 (SELECT count(*) FROM albums a WHERE a.owner_id = u.id), max(p.uploaded_at)
          FROM users u LEFT JOIN photos p ON p.owner_id = u.id GROUP BY u.id ORDER BY 3 DESC, u.username").fetch_all(db).await?;
     let monthly: Vec<(String, i64, i64)> = sqlx::query_as(
-        "SELECT to_char(m, 'YYYY-MM'), count(p.id), COALESCE(sum(p.size_bytes),0)::BIGINT
-         FROM generate_series(date_trunc('month', now()) - interval '11 months', date_trunc('month', now()), interval '1 month') m
-         LEFT JOIN photos p ON date_trunc('month', p.uploaded_at) = m GROUP BY m ORDER BY m").fetch_all(db).await?;
+        "WITH per AS (
+             SELECT date_trunc('month', uploaded_at) AS m, count(*) AS c, sum(size_bytes)::BIGINT AS b FROM photos
+             WHERE uploaded_at >= date_trunc('month', now()) - interval '11 months' GROUP BY 1)
+         SELECT to_char(g, 'YYYY-MM'), COALESCE(per.c, 0), COALESCE(per.b, 0)::BIGINT
+         FROM generate_series(date_trunc('month', now()) - interval '11 months', date_trunc('month', now()), interval '1 month') g
+         LEFT JOIN per ON per.m = g ORDER BY g").fetch_all(db).await?;
     let formats: Vec<(String, i64, i64)> = sqlx::query_as(
         "SELECT mime, count(*), sum(size_bytes)::BIGINT FROM photos GROUP BY mime ORDER BY 2 DESC").fetch_all(db).await?;
     let cameras: Vec<(String, i64)> = sqlx::query_as(
@@ -1142,9 +1249,9 @@ async fn list_albums(State(st): State<AppState>, user: User) -> R<Json<Vec<Album
     let rows = sqlx::query_as::<_, Album>(
         "SELECT a.id, a.owner_id, u.username AS owner, a.name, a.description, a.created_at,
             (SELECT count(*) FROM photos p WHERE p.album_id = a.id) AS count,
-            (SELECT p.id FROM photos p WHERE p.album_id = a.id ORDER BY p.uploaded_at DESC LIMIT 1) AS cover,
-            (SELECT p.rotation FROM photos p WHERE p.album_id = a.id ORDER BY p.uploaded_at DESC LIMIT 1) AS cover_rotation
+            c.id AS cover, c.rotation AS cover_rotation
          FROM albums a JOIN users u ON u.id = a.owner_id
+         LEFT JOIN LATERAL (SELECT p.id, p.rotation FROM photos p WHERE p.album_id = a.id ORDER BY p.uploaded_at DESC LIMIT 1) c ON TRUE
          WHERE a.owner_id = $1 OR $2 ORDER BY lower(a.name)",
     )
     .bind(user.id)
@@ -1245,6 +1352,9 @@ fn build_app(st: AppState) -> Router {
         .route("/users/:id/password", post(set_user_password))
         .route("/photos", get(list_photos).post(upload))
         .route("/photos/album", post(move_to_album))
+        .route("/photos/facets", get(photo_facets))
+        .route("/photos/timeline", get(photo_timeline))
+        .route("/photos/map", get(photo_map))
         .route("/photos/delete", post(delete_photos))
         .route("/photos/:id", get(get_photo).patch(update_photo).delete(delete_photo))
         .route("/photos/:id/file", get(photo_file))

@@ -4,6 +4,103 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and the project follows [Semantic Versioning](https://semver.org/).
 
+## [0.17.1] - 2026-11-27
+Third review of the whole app (found with an independent code review).
+### Fixed
+- **The date taken was shifted by the browser's time zone.** EXIF stores the camera's clock time without a time zone. It is now shown exactly as recorded (a photo taken at 19:20 shows 19:20, not 20:20 or 21:20 in Slovakia). Upload times are still shown in local time. Not visible in tests before, because the test browser runs in UTC.
+- **Timeline month counts kept the numbers of the previous filter or search.** They are now cleared on every reload and replaced with the current counts.
+- **Fast changes on the map or timeline:** an older, slower answer could end up on screen. On the map it could also produce two maps, the error "Map container is already initialized", or a popup opening the wrong photo. Map and timeline requests now carry a sequence number like the photo list, popups refer to photo ids, and the old map is removed first.
+- **A timeline jump kept loading pages** (up to 200) after the user switched to another view. It now stops.
+- **An invalid From/To date** left the old filter active while the field showed the bad text. The active value is shown again.
+- **Deleting a photo from the map viewer rebuilt the whole map** and lost the zoom and position. Now only its marker is removed.
+- **Quick settings changes could overwrite each other** (for example an accent click right after a map change). Saves now run one after another, each starting from the result of the previous one, and a failed accent change is reverted in the UI.
+- Statistics counted photos with a GPS tag even when the position was unusable. They now count like the map.
+- `gps_coord` (migration `0014`): keeps a leading minus sign, treats 0/0 (a camera without a GPS fix) as "no position" instead of a point off Africa, and no longer runs an exception handler (subtransaction) for every row. Existing rows were recomputed; production still has 255 of 286 photos placed, and no 0/0 points.
+- The date in the search text no longer depends on the time zone of the database connection that writes the row.
+- The filter choices (cameras, formats) are refreshed right after uploads and deletes instead of after up to 60 s.
+### Tests
+- Backend **77** (+5): `gps_coord` edge cases, search by date in another session time zone, GPS statistics, the 5000-photo map limit, album plus *not in an album*.
+- E2E **56** (+7): time zone (Europe/Bratislava), timeline counts with a filter, a slow map search, deleting from the map, an invalid date, a jump stopped by a view switch, overlapping settings saves.
+
+## [0.17.0] - 2026-11-27
+### Added
+- **Map source per user** (Settings → new panel **Map**, saved automatically). Migration `0013`, column `map_mode`.
+  - **Online:** detailed OpenStreetMap tiles. This is the default and works as before, falling back to the built-in map when the tiles can't be loaded.
+  - **Offline:** only the built-in country map. Not a single request goes to the internet, even when it is available. Zoom stops at level 10, where the 1:50m shapes still make sense, and the attribution says "offline map". Markers, clusters, popups and the viewer work the same.
+  - API: `map_mode` (`online` / `offline`) in `GET/PUT /api/me/settings`. Other values are refused with 400, and clients that don't send the field get the default.
+- New screenshot of the settings with the Map panel.
+### Documentation
+- README: new section **Resource usage**, with values measured on the production server (idle memory ~2 MB, image ~130 MB, startup and response times), and **Why Rust**, covering the benefits and the cost of a slower build cycle, with options to speed it up.
+### Tests
+- Backend **72** (+1): default, both modes, refused values, older clients, per user.
+- E2E **49** (+1): switching in Settings. Offline makes zero requests outside the app, draws no tiles and the built-in map, and markers and the viewer still work; back online, OpenStreetMap tiles are requested again. The settings test now counts 5 panels.
+
+## [0.16.1] - 2026-11-27
+### Changed
+- **Date filter in the dd-mm-yyyy format.** It is a text field with the hint `dd-mm-yyyy` instead of the browser's date field, which showed mm/dd/yyyy.
+  - `1.2.2024`, `1/2/2024` and `01022024` are accepted too and shown as `01-02-2024`.
+  - Invalid dates (31-02, 29-02 in a common year) are marked, a hint is shown, and the previous value stays. The server still receives ISO `YYYY-MM-DD`.
+### Added
+- **The map works without internet:** a built-in base map with country shapes and borders (Natural Earth 1:50m, public domain, via world-atlas and topojson-client, ISC) in `static/vendor/world/`.
+  - About 0.75 MB on disk and ~230 kB transferred with gzip, loaded only when the map is opened.
+  - Online, OpenStreetMap tiles cover it. Offline, the note *"Offline: map tiles can't be loaded …"* is shown, and markers, popups and the viewer keep working. Shapes that cross the 180° meridian are unwrapped, so no lines run across the map.
+- README section **Offline use**: every script, style and icon is local, and only the map tiles come from the internet.
+### Fixed
+- **A slow photo list drew over another page:** moving to Map, Albums or Settings while the list was still loading (for example right after an upload) replaced the new page with the photo grid. Requests of the previous view are now dropped.
+- The sea colour of the map was overridden by `leaflet.css`.
+### Tests
+- Backend **71** (+2): timeline, map and facets need a login and respect the album filter, and date bounds cover whole days (23:59:59 included, reversed ranges empty).
+- E2E **48** (+4): the dd-mm-yyyy date filter, the map with the internet cut off, the whole app with every external request blocked (no script errors, nothing but map tiles from outside), and the slow-list race.
+
+## [0.16.0] - 2026-11-27
+### Added
+- **Timeline** (navigation → *Timeline*): photos grouped by month of the date taken (or upload date when unknown), newest first.
+  - Month headers show the number of photos and stay visible while you scroll.
+  - A **scrubber** on the right lists years and months: a click jumps to the month and loads further pages as needed, and the current month is highlighted while scrolling.
+  - Months are computed in UTC on the server and in the browser alike, so the counts always match.
+  - API `GET /api/photos/timeline`.
+- **Map** (navigation → *Map*): photos with GPS coordinates on OpenStreetMap.
+  - Close photos are grouped into numbered clusters, and identical positions spread out when you zoom in. A marker shows a thumbnail, title and date, and **Open** starts the viewer.
+  - Coordinates come from the stored EXIF as generated database columns `lat`/`lon` (migration `0012`, function `gps_coord`). Existing photos were placed straight away, with no file access: 255 of 286 photos in production.
+  - Leaflet 1.9.4 and Leaflet.markercluster 1.5.3 are bundled in `static/vendor/leaflet/` (MIT, licences included) and loaded only when the map is opened. Only the map tiles come from openstreetmap.org.
+  - API `GET /api/photos/map` (up to 5000 photos).
+- **Advanced filters** (the **Filters** button in the top bar): date taken from/to, camera, file format, *not in an album*, *without tags*, *with location*.
+  - The choices come from the user's own library, with counts.
+  - The filters work together with the search in all photo views (All photos, Favorites, album, Timeline, Map) and also limit **Export ZIP**.
+  - A badge shows the number of active filters, and there is **Clear filters**.
+  - API: new list parameters `from`, `to`, `camera`, `mime`, `no_album`, `untagged`, `has_gps`, and `GET /api/photos/facets`.
+- Screenshots `timeline.png`, `map.png`, `filters.png`.
+### Fixed
+- Jumping to the last month on a short page lost its highlight in the scrubber. When the page is scrolled to the end, the last month now counts as the current one.
+### Tests
+- Backend **69** (+4): GPS from EXIF (N/S/E/W, EXIF added later, broken values), the map endpoint (only located photos, per user, filters, login required), timeline counts in line with the list order, every advanced filter alone and combined, facets, export with filters.
+- E2E **44** (+3): timeline, map and filters through the UI. The test photos get real EXIF dates, cameras and GPS positions, written in the browser.
+
+## [0.15.0] - 2026-11-27
+Second full review for bugs, speed, efficiency and stability.
+### Fixed
+- **Two quick rotations could corrupt the dimensions for good** (two tabs, or a save racing a turn): width/height were swapped from a value read earlier. The rotation and the swap are now one atomic SQL statement against the stored value.
+- **A failed "Save changes" could still store the rotation** (for example when the album was deleted meanwhile). The next save then turned the photo twice. Everything is validated first and then stored in one statement.
+- **The EXIF fill-in stored an empty EXIF for good** when a file couldn't be read (disk not ready, I/O error). It now skips the photo and tries again on the next start.
+- **Ctrl/Cmd shortcuts triggered viewer actions:** Ctrl+F (browser find) toggled the favourite, Ctrl+S started the slideshow, Ctrl+R turned the photo. Combinations with Ctrl/Cmd/Alt now go to the browser, keys don't act on the photo while a dialog is open, and editable fields are recognised.
+- A save that finished after you had already moved to the next photo dropped that photo's unsaved turn.
+- The slideshow didn't re-fit a turned photo after the window or fullscreen size changed.
+- Photos without stored dimensions are sized from the loaded image in the viewer.
+- The preload cache of the viewer is a real LRU with at most 8 photos.
+### Performance
+- **Search ~2× faster now, and it no longer slows down linearly** with the size of the library: a precomputed `search_text` column (trigger) with a trigram index (`pg_trgm`, migration `0010`). Measured on 286 photos: 46 → 24 ms and 24 → 14 ms, and the database uses `photos_search_trgm_idx`.
+- Indexes for all sort orders of the admin view (migration `0011`).
+- Album list: count and cover in one lateral lookup instead of three subqueries per album.
+- Monthly statistics read only the last 12 months instead of joining all photos 12 times.
+- One query less for every image and thumbnail: the disk path comes with the photo row and is never sent to the browser.
+- **ZIP export** is built in the system temp dir (`EXPORT_TMP_DIR`) instead of on the photo HDD, with a free-space check first (HTTP 507 with a clear message instead of a full disk and a 500).
+### Tests
+- Backend **65** (+6): 8 concurrent turns, racing absolute saves, failed save without a stored rotation, EXIF fill-in with an unreadable file, monthly statistics, no disk path in the JSON, search text kept current.
+- E2E **41** (+4): browser shortcuts and dialogs, a slow save while turning the next photo, slideshow re-fit on resize, bounded preload cache.
+### Not changed (on purpose)
+- The ZIP is still built completely before it is sent. A true stream would need a custom ZIP/ZIP64 writer, because the `zip` library in use can't write without seeking.
+- Paging still uses `OFFSET`. With hundreds to a few thousand photos per user this is a few milliseconds.
+
 ## [0.14.0] - 2026-11-27
 ### Changed: browsing is fast and smooth
 - **Rotation no longer costs any time.** The server used to re-encode rotated photos on every request (measured: 87 ms instead of 5 ms for a 400 kB photo, several times more for large ones). It now always sends the stored files, and the **browser turns them with CSS**. Measured afterwards: 4 ms rotated and unrotated alike, same bytes, same ETag. Rotation stays metadata only, one number in the database, and no file changes.

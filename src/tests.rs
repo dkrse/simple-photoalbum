@@ -212,7 +212,7 @@ async fn settings_roundtrip_and_validation(pool: PgPool) {
     let t = setup(pool).await;
     let u = t.user("sam").await;
     let ok = json!({"sort": "random", "page_size": 24, "paging": "pages", "accent": "teal",
-                    "slideshow_effect": "kenburns", "slideshow_interval": 8, "slideshow_progress": false});
+                    "slideshow_effect": "kenburns", "slideshow_interval": 8, "slideshow_progress": false, "map_mode": "offline"});
     assert_eq!(t.call(Method::PUT, "/api/me/settings", Some(&u), Some(ok.clone())).await.status, StatusCode::OK);
     assert_eq!(t.get("/api/me/settings", &u).await.json(), ok);
     for bad in [
@@ -680,8 +680,8 @@ async fn export_selection_names_and_owner_folders(pool: PgPool) {
     assert_eq!(names.len(), 4);
     assert!(names.contains(&"bob/pic.png".to_string()));
     assert!(names.iter().filter(|n| n.starts_with("alice/")).count() == 3);
-    // temporary zip files are cleaned up
-    assert_eq!(std::fs::read_dir(t.dir.join(".tmp")).unwrap().count(), 0);
+    // the ZIP is built outside the photo directory (system temp), nothing is left on the photo disk
+    assert!(!t.dir.join(".tmp").exists());
 }
 
 // ---------------- extension-less storage ----------------
@@ -1266,4 +1266,380 @@ async fn rotation_is_saved_with_the_form(pool: PgPool) {
     let r = t.call(Method::PATCH, &format!("/api/photos/{id}"), Some(&c), Some(json!({"title": "Nope", "rotation": 45}))).await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
     assert_eq!(t.get(&format!("/api/photos/{id}"), &c).await.json()["title"], "Again");
+}
+
+// ---------------- precomputed search text ----------------
+#[sqlx::test(migrations = "./migrations")]
+async fn search_text_stays_current(pool: PgPool) {
+    let t = setup(pool.clone()).await;
+    let (u, admin) = (t.user("searcher").await, t.admin().await);
+    let id = t.upload_one(&u, "first-name.png", 31).await;
+    let q = |s: &str| format!("/api/photos?q={s}");
+    assert_eq!(t.get(&q("first-name"), &u).await.json()["total"], 1, "file name");
+    // edits through the API
+    t.call(Method::PATCH, &format!("/api/photos/{id}"), Some(&u),
+           Some(json!({"title": "Harbour Lights", "description": "Évening wálk", "tags": ["Boats"]}))).await;
+    for (s, n) in [("harbour", 1), ("LIGHTS", 1), ("évening", 1), ("boats", 1), ("first-name", 1), ("nothing", 0)] {
+        assert_eq!(t.get(&q(s), &u).await.json()["total"], n, "{s}");
+    }
+    // EXIF written later (e.g. by the background fill-in) is searchable too
+    sqlx::query(r#"UPDATE photos SET exif = '{"LensModel": "Zoomar 50"}' WHERE id = $1"#).bind(id as i32).execute(&pool).await.unwrap();
+    assert_eq!(t.get(&q("zoomar"), &u).await.json()["total"], 1, "exif value");
+    // album name and owner name come from the joined tables
+    let alb = t.post("/api/albums", &u, json!({"name": "Seaside"})).await.json()["id"].as_i64().unwrap();
+    t.post("/api/photos/album", &u, json!({"ids": [id], "album_id": alb})).await;
+    assert_eq!(t.get(&q("seaside"), &u).await.json()["total"], 1, "album name");
+    t.call(Method::PATCH, &format!("/api/albums/{alb}"), Some(&u), Some(json!({"name": "Coast"}))).await;
+    assert_eq!(t.get(&q("coast"), &u).await.json()["total"], 1, "renamed album");
+    assert_eq!(t.get(&q("seaside"), &u).await.json()["total"], 0, "old album name gone");
+    assert_eq!(t.get(&q("searcher"), &admin).await.json()["total"], 1, "owner name (admin view)");
+    // several terms must all match, in any field
+    assert_eq!(t.get(&q("harbour+coast+zoomar"), &u).await.json()["total"], 1);
+    assert_eq!(t.get(&q("harbour+mountain"), &u).await.json()["total"], 0);
+    // the column itself is filled by the database
+    let (st,): (String,) = sqlx::query_as("SELECT search_text FROM photos WHERE id = $1").bind(id as i32).fetch_one(&pool).await.unwrap();
+    assert!(st.contains("harbour lights") && st.contains("zoomar 50") && st.contains("boats"), "{st}");
+}
+
+
+// ---------------- second review: rotation races, PATCH atomicity, backfill, export, stats ----------------
+#[sqlx::test(migrations = "./migrations")]
+async fn concurrent_rotations_keep_dimensions_consistent(pool: PgPool) {
+    let t = setup(pool).await;
+    let c = t.admin().await;
+    let id = t.upload_one(&c, "spin.png", 41).await;   // 16 x 12
+    let mut set = tokio::task::JoinSet::new();
+    for _ in 0..8 {
+        let req = Request::post(format!("/api/photos/{id}/rotate")).header(header::COOKIE, &c)
+            .header(header::CONTENT_TYPE, "application/json").body(Body::from(json!({"degrees": 90}).to_string())).unwrap();
+        let app = t.app.clone();
+        set.spawn(async move { app.oneshot(req).await.unwrap().status() });
+    }
+    while let Some(s) = set.join_next().await { assert_eq!(s.unwrap(), StatusCode::OK); }
+    // 8 quarter turns = 720°: back to 0 and the original size, no turn lost
+    let p = t.get(&format!("/api/photos/{id}"), &c).await.json();
+    assert_eq!((p["rotation"].as_i64(), p["width"].as_i64(), p["height"].as_i64()), (Some(0), Some(16), Some(12)));
+    // concurrent absolute saves: whatever wins, the dimensions match the rotation
+    let mut set = tokio::task::JoinSet::new();
+    for r in [90, 270, 180, 90, 0, 270] {
+        let req = Request::patch(format!("/api/photos/{id}")).header(header::COOKIE, &c)
+            .header(header::CONTENT_TYPE, "application/json").body(Body::from(json!({"rotation": r}).to_string())).unwrap();
+        let app = t.app.clone();
+        set.spawn(async move { app.oneshot(req).await.unwrap().status() });
+    }
+    while let Some(s) = set.join_next().await { assert_eq!(s.unwrap(), StatusCode::OK); }
+    let p = t.get(&format!("/api/photos/{id}"), &c).await.json();
+    let quarter = p["rotation"].as_i64().unwrap() % 180 == 90;
+    assert_eq!((p["width"].as_i64(), p["height"].as_i64()), if quarter { (Some(12), Some(16)) } else { (Some(16), Some(12)) }, "{p}");
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn failed_save_does_not_store_the_rotation(pool: PgPool) {
+    let t = setup(pool).await;
+    let (u, other) = (t.user("saver").await, t.user("owner2").await);
+    let id = t.upload_one(&u, "s.png", 42).await;
+    let foreign = t.post("/api/albums", &other, json!({"name": "Not yours"})).await.json()["id"].as_i64().unwrap();
+    let r = t.call(Method::PATCH, &format!("/api/photos/{id}"), Some(&u),
+                   Some(json!({"rotation": 90, "title": "x", "album_id": foreign}))).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    let p = t.get(&format!("/api/photos/{id}"), &u).await.json();
+    assert_eq!((p["rotation"].as_i64(), p["width"].as_i64(), p["title"].as_str()), (Some(0), Some(16), Some("s")), "nothing stored");
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn exif_backfill_keeps_trying_when_a_file_cannot_be_read(pool: PgPool) {
+    let t = setup(pool.clone()).await;
+    let c = t.admin().await;
+    let id = t.upload_one(&c, "gone.png", 43).await as i32;
+    sqlx::query("UPDATE photos SET exif = NULL, stored_name = 'zz/missing' WHERE id = $1").bind(id).execute(&pool).await.unwrap();
+    backfill_exif(AppState::new(pool.clone(), t.dir.clone())).await;
+    let (e,): (Option<Value>,) = sqlx::query_as("SELECT exif FROM photos WHERE id = $1").bind(id).fetch_one(&pool).await.unwrap();
+    assert!(e.is_none(), "unreadable file: EXIF stays NULL so it is retried, got {e:?}");
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn monthly_statistics_count_this_month(pool: PgPool) {
+    let t = setup(pool.clone()).await;
+    let c = t.admin().await;
+    for i in 0..3u8 { t.upload_one(&c, &format!("m{i}.png"), 44 + i).await; }
+    // one photo from two years ago must not show up in the last 12 months
+    sqlx::query("UPDATE photos SET uploaded_at = now() - interval '2 years' WHERE title = 'm0'").execute(&pool).await.unwrap();
+    let s = t.get("/api/admin/stats", &c).await.json();
+    let months = s["monthly"].as_array().unwrap();
+    assert_eq!(months.len(), 12);
+    assert_eq!(months[11]["photos"], 2, "this month");
+    assert_eq!(months.iter().map(|m| m["photos"].as_i64().unwrap()).sum::<i64>(), 2);
+    assert_eq!(s["totals"]["photos"], 3);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn photo_json_does_not_expose_the_disk_path(pool: PgPool) {
+    let t = setup(pool).await;
+    let c = t.admin().await;
+    let id = t.upload_one(&c, "p.png", 48).await;
+    let one = t.get(&format!("/api/photos/{id}"), &c).await.json();
+    let list = t.get("/api/photos", &c).await.json();
+    assert!(one.get("stored_name").is_none() && list["photos"][0].get("stored_name").is_none());
+}
+
+// ---------------- GPS / map, timeline, advanced filters ----------------
+/// JPEG with EXIF date taken, camera and (optionally) GPS position.
+fn jpeg_gps(seed: u8, date: &str, make: &str, gps: Option<((u32, u32, u32), char, (u32, u32, u32), char)>) -> Vec<u8> {
+    use exif::{experimental::Writer, Field, In, Rational, Tag, Value as EV};
+    let img = image::RgbImage::from_fn(20, 10, |x, y| image::Rgb([seed, (x * 9) as u8, (y * 19) as u8]));
+    let mut jpg = Cursor::new(Vec::new());
+    img.write_to(&mut jpg, image::ImageFormat::Jpeg).unwrap();
+    let jpg = jpg.into_inner();
+    let ascii = |t, s: &str| Field { tag: t, ifd_num: In::PRIMARY, value: EV::Ascii(vec![s.as_bytes().to_vec()]) };
+    let dms = |(d, m, s): (u32, u32, u32)| EV::Rational(vec![Rational { num: d, denom: 1 }, Rational { num: m, denom: 1 }, Rational { num: s, denom: 1 }]);
+    let mut fields = vec![ascii(Tag::Make, make), ascii(Tag::DateTimeOriginal, date)];
+    if let Some((la, lr, lo, or)) = gps {
+        fields.push(ascii(Tag::GPSLatitudeRef, &lr.to_string()));
+        fields.push(Field { tag: Tag::GPSLatitude, ifd_num: In::PRIMARY, value: dms(la) });
+        fields.push(ascii(Tag::GPSLongitudeRef, &or.to_string()));
+        fields.push(Field { tag: Tag::GPSLongitude, ifd_num: In::PRIMARY, value: dms(lo) });
+    }
+    let mut w = Writer::new();
+    for f in &fields { w.push_field(f); }
+    let mut tiff = Cursor::new(Vec::new());
+    w.write(&mut tiff, false).unwrap();
+    let tiff = tiff.into_inner();
+    let mut out = vec![0xFF, 0xD8, 0xFF, 0xE1];
+    out.extend(((2 + 6 + tiff.len()) as u16).to_be_bytes());
+    out.extend(b"Exif\0\0");
+    out.extend(tiff);
+    out.extend(&jpg[2..]);
+    out
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn gps_coordinates_come_from_exif(pool: PgPool) {
+    let t = setup(pool.clone()).await;
+    let c = t.admin().await;
+    let up = |name: &str, data: Vec<u8>| { let (t, c, n) = (&t, &c, name.to_string()); async move { t.upload(c, &[(&n, data)], None).await["uploaded"][0].as_i64().unwrap() } };
+    let kosice = up("ke.jpg", jpeg_gps(1, "2024:07:15 10:00:00", "Cam", Some(((48, 43, 12), 'N', (21, 15, 36), 'E')))).await;
+    let rio = up("rio.jpg", jpeg_gps(2, "2023:01:02 10:00:00", "Cam", Some(((22, 54, 0), 'S', (43, 12, 0), 'W')))).await;
+    let none = up("none.jpg", jpeg_gps(3, "2022:05:05 10:00:00", "Cam", None)).await;
+    let get = |id: i64| { let (t, c) = (&t, &c); async move { t.get(&format!("/api/photos/{id}"), c).await.json() } };
+    let p = get(kosice).await;
+    assert!((p["lat"].as_f64().unwrap() - 48.72).abs() < 1e-6 && (p["lon"].as_f64().unwrap() - 21.26).abs() < 1e-6, "{p}");
+    let p = get(rio).await;
+    assert!((p["lat"].as_f64().unwrap() + 22.9).abs() < 1e-6 && (p["lon"].as_f64().unwrap() + 43.2).abs() < 1e-6, "south/west are negative: {p}");
+    assert!(get(none).await["lat"].is_null());
+    // rows whose EXIF arrives later (or was stored by an older version) get coordinates too
+    sqlx::query(r#"UPDATE photos SET exif = '{"GPSLatitude": "48 deg 32 min 0 sec N", "GPSLatitudeRef": "N", "GPSLongitude": "21 deg 43 min 0 sec E", "GPSLongitudeRef": "E"}' WHERE id = $1"#)
+        .bind(none as i32).execute(&pool).await.unwrap();
+    let p = get(none).await;
+    assert!((p["lat"].as_f64().unwrap() - 48.533333).abs() < 1e-5 && (p["lon"].as_f64().unwrap() - 21.716666).abs() < 1e-5, "{p}");
+    // garbage never breaks anything
+    sqlx::query(r#"UPDATE photos SET exif = '{"GPSLatitude": "unknown", "GPSLongitude": "999 deg"}' WHERE id = $1"#)
+        .bind(none as i32).execute(&pool).await.unwrap();
+    let p = get(none).await;
+    assert!(p["lat"].is_null() && p["lon"].is_null());
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn map_endpoint_lists_only_located_photos_of_the_user(pool: PgPool) {
+    let t = setup(pool).await;
+    let (a, b, admin) = (t.user("mapa").await, t.user("mapb").await, t.admin().await);
+    t.upload(&a, &[("a1.jpg", jpeg_gps(11, "2024:01:01 10:00:00", "Nikon", Some(((48, 0, 0), 'N', (17, 0, 0), 'E'))))], None).await;
+    t.upload(&a, &[("a2.jpg", jpeg_gps(12, "2024:02:01 10:00:00", "Canon", Some(((49, 0, 0), 'N', (18, 0, 0), 'E'))))], None).await;
+    t.upload(&a, &[("a3.jpg", jpeg_gps(13, "2024:03:01 10:00:00", "Canon", None))], None).await;
+    t.upload(&b, &[("b1.jpg", jpeg_gps(14, "2024:04:01 10:00:00", "Sony", Some(((50, 0, 0), 'N', (19, 0, 0), 'E'))))], None).await;
+    let m = t.get("/api/photos/map", &a).await.json();
+    let names: Vec<&str> = m["photos"].as_array().unwrap().iter().map(|p| p["original_name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["a2.jpg", "a1.jpg"], "own located photos, newest first");
+    assert_eq!(m["truncated"], false);
+    assert_eq!(t.get("/api/photos/map?q=nikon", &a).await.json()["photos"].as_array().unwrap().len(), 1, "filters apply");
+    assert_eq!(t.get("/api/photos/map", &admin).await.json()["photos"].as_array().unwrap().len(), 3, "admin: everyone");
+    assert_eq!(t.call(Method::GET, "/api/photos/map", None, None).await.status, StatusCode::UNAUTHORIZED);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn timeline_counts_per_month(pool: PgPool) {
+    let t = setup(pool).await;
+    let c = t.user("timer").await;
+    for (i, d) in ["2024:07:15 10:00:00", "2024:07:01 00:30:00", "2024:06:30 23:30:00", "2023:12:31 12:00:00"].iter().enumerate() {
+        t.upload(&c, &[(&format!("t{i}.jpg"), jpeg_gps(20 + i as u8, d, if i == 0 { "Nikon" } else { "Canon" }, None))], None).await;
+    }
+    let tl = t.get("/api/photos/timeline", &c).await.json();
+    assert_eq!(tl, json!([{"month": "2024-07", "photos": 2}, {"month": "2024-06", "photos": 1}, {"month": "2023-12", "photos": 1}]));
+    // same filters as the list
+    assert_eq!(t.get("/api/photos/timeline?camera=Nikon", &c).await.json(), json!([{"month": "2024-07", "photos": 1}]));
+    // the counts line up with the "date taken" order of the list
+    let list = t.get("/api/photos?sort=taken", &c).await.json();
+    let order: Vec<&str> = list["photos"].as_array().unwrap().iter().map(|p| p["original_name"].as_str().unwrap()).collect();
+    assert_eq!(order, ["t0.jpg", "t1.jpg", "t2.jpg", "t3.jpg"]);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn advanced_filters(pool: PgPool) {
+    let t = setup(pool).await;
+    let (c, other) = (t.user("filt").await, t.user("filtother").await);
+    let id = |v: Value| v["uploaded"][0].as_i64().unwrap();
+    let p1 = id(t.upload(&c, &[("p1.jpg", jpeg_gps(31, "2024:07:15 10:00:00", "Nikon", Some(((48, 0, 0), 'N', (17, 0, 0), 'E'))))], None).await);
+    let p2 = id(t.upload(&c, &[("p2.jpg", jpeg_gps(32, "2024:03:01 10:00:00", "Canon", None))], None).await);
+    let p3 = t.upload_one(&c, "p3.png", 33).await;   // no EXIF: date = upload time, camera "Unknown"
+    t.upload(&other, &[("o.jpg", jpeg_gps(34, "2024:07:16 10:00:00", "Nikon", None))], None).await;
+    let alb = t.post("/api/albums", &c, json!({"name": "F"})).await.json()["id"].as_i64().unwrap();
+    t.post("/api/photos/album", &c, json!({"ids": [p1], "album_id": alb})).await;
+    t.call(Method::PATCH, &format!("/api/photos/{p2}"), Some(&c), Some(json!({"tags": ["x"]}))).await;
+    let ids = |q: &str| { let (t, c, q) = (&t, &c, q.to_string()); async move {
+        let mut v: Vec<i64> = t.get(&format!("/api/photos?{q}"), c).await.json()["photos"].as_array().unwrap().iter().map(|p| p["id"].as_i64().unwrap()).collect();
+        v.sort(); v } };
+    assert_eq!(ids("from=2024-07-01&to=2024-07-31").await, [p1], "date range");
+    assert_eq!(ids("from=2024-03-01&to=2024-03-01").await, [p2], "single day, inclusive");
+    assert_eq!(ids("to=2024-06-30").await, [p2], "only an upper bound");
+    assert_eq!(ids("camera=Nikon").await, [p1], "camera (own photos only)");
+    assert_eq!(ids("camera=Unknown").await, [p3]);
+    assert_eq!(ids("mime=image/png").await, [p3], "format");
+    assert_eq!(ids("no_album=true").await, [p2, p3], "not in an album");
+    assert_eq!(ids("untagged=true").await, [p1, p3], "without tags");
+    assert_eq!(ids("has_gps=true").await, [p1], "with GPS");
+    assert_eq!(ids("has_gps=true&camera=Canon").await, Vec::<i64>::new(), "combined");
+    assert_eq!(ids("q=p2&untagged=true").await, Vec::<i64>::new(), "with search");
+    assert_eq!(ids("from=garbage").await.len(), 3, "invalid date is ignored, not an error");
+    // facets: own photos only
+    let f = t.get("/api/photos/facets", &c).await.json();
+    let cams: Vec<&str> = f["cameras"].as_array().unwrap().iter().map(|x| x["name"].as_str().unwrap()).collect();
+    assert_eq!(cams.len(), 3);
+    assert!(cams.contains(&"Nikon") && cams.contains(&"Canon") && cams.contains(&"Unknown"));
+    assert_eq!(f["cameras"].as_array().unwrap().iter().find(|x| x["name"] == "Nikon").unwrap()["photos"], 1, "other user's Nikon not counted");
+    assert_eq!(f["with_gps"], 1);
+    assert_eq!(f["first"].as_str().unwrap().get(..10), Some("2024-03-01"));
+    // export uses the same filters
+    assert_eq!(zip_names(t.get("/api/export?untagged=true&mime=image/jpeg", &c).await.body), ["p1.jpg"]);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn timeline_map_facets_need_login_and_respect_album_filter(pool: PgPool) {
+    let t = setup(pool).await;
+    for uri in ["/api/photos/timeline", "/api/photos/map", "/api/photos/facets"] {
+        assert_eq!(t.call(Method::GET, uri, None, None).await.status, StatusCode::UNAUTHORIZED, "{uri}");
+    }
+    let c = t.user("albtl").await;
+    let alb = t.post("/api/albums", &c, json!({"name": "Trip"})).await.json()["id"].as_i64().unwrap() as i32;
+    t.upload(&c, &[("in.jpg", jpeg_gps(51, "2021:05:05 10:00:00", "Nikon", Some(((45, 0, 0), 'N', (15, 0, 0), 'E'))))], Some(alb)).await;
+    t.upload(&c, &[("out.jpg", jpeg_gps(52, "2020:01:01 10:00:00", "Nikon", Some(((46, 0, 0), 'N', (16, 0, 0), 'E'))))], None).await;
+    assert_eq!(t.get(&format!("/api/photos/timeline?album={alb}"), &c).await.json(), json!([{"month": "2021-05", "photos": 1}]));
+    assert_eq!(t.get(&format!("/api/photos/map?album={alb}"), &c).await.json()["photos"].as_array().unwrap().len(), 1);
+    assert_eq!(t.get("/api/photos/map?from=2021-01-01", &c).await.json()["photos"][0]["original_name"], "in.jpg");
+    assert_eq!(t.get("/api/photos/timeline?to=2020-12-31", &c).await.json(), json!([{"month": "2020-01", "photos": 1}]));
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn date_filter_bounds_are_whole_days(pool: PgPool) {
+    let t = setup(pool).await;
+    let c = t.user("days").await;
+    for (n, d) in [("a", "2024:02:29 23:59:59"), ("b", "2024:03:01 00:00:00"), ("c", "2024:02:29 00:00:00")] {
+        t.upload(&c, &[(&format!("{n}.jpg"), jpeg_gps(n.as_bytes()[0], d, "X", None))], None).await;
+    }
+    let names = |q: &str| { let (t, c, q) = (&t, &c, q.to_string()); async move {
+        let mut v: Vec<String> = t.get(&format!("/api/photos?{q}"), c).await.json()["photos"].as_array().unwrap().iter().map(|p| p["original_name"].as_str().unwrap().to_string()).collect();
+        v.sort(); v } };
+    assert_eq!(names("from=2024-02-29&to=2024-02-29").await, ["a.jpg", "c.jpg"], "whole day incl. 23:59:59");
+    assert_eq!(names("from=2024-03-01").await, ["b.jpg"], "from midnight");
+    assert_eq!(names("from=2024-03-01&to=2024-02-29").await, Vec::<String>::new(), "reversed range is empty, not an error");
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn map_mode_setting(pool: PgPool) {
+    let t = setup(pool).await;
+    let u = t.user("mapper").await;
+    assert_eq!(t.get("/api/me", &u).await.json()["settings"]["map_mode"], "online", "default");
+    let base = json!({"sort": "added", "page_size": 60, "paging": "infinite", "accent": "violet"});
+    for mode in ["offline", "online", "offline"] {
+        let mut b = base.clone(); b["map_mode"] = json!(mode);
+        assert_eq!(t.call(Method::PUT, "/api/me/settings", Some(&u), Some(b)).await.status, StatusCode::OK);
+        assert_eq!(t.get("/api/me/settings", &u).await.json()["map_mode"], mode);
+    }
+    for bad in ["satellite", "", "OFFLINE"] {
+        let mut b = base.clone(); b["map_mode"] = json!(bad);
+        assert_eq!(t.call(Method::PUT, "/api/me/settings", Some(&u), Some(b)).await.status, StatusCode::BAD_REQUEST, "{bad}");
+    }
+    // a client that doesn't know the field gets the default back (not an error)
+    assert_eq!(t.call(Method::PUT, "/api/me/settings", Some(&u), Some(base)).await.json()["map_mode"], "online");
+    // per user
+    let other = t.user("mapper2").await;
+    assert_eq!(t.get("/api/me/settings", &other).await.json()["map_mode"], "online");
+}
+
+// ---------------- third review: gps_coord edge cases, search date, stats, map limit ----------------
+#[sqlx::test(migrations = "./migrations")]
+async fn gps_coord_edge_cases(pool: PgPool) {
+    let cases: &[(&str, Option<&str>, f64, Option<f64>)] = &[
+        ("48 deg 32 min 0 sec N", Some("N"), 90.0, Some(48.533333)),
+        ("48 deg 32 min 0 sec", Some("S"), 90.0, Some(-48.533333)),
+        ("21 deg 43 min 0 sec W", None, 180.0, Some(-21.716667)),   // ref inside the value
+        ("-33.8688", None, 90.0, Some(-33.8688)),                    // signed decimal
+        ("-33.8688", Some("S"), 90.0, Some(-33.8688)),               // sign and ref: still south
+        ("0 deg 0 min 0 sec N", Some("N"), 90.0, None),              // no GPS fix
+        ("95 deg", Some("N"), 90.0, None),                           // out of range
+        ("190 deg", Some("E"), 180.0, None),
+        ("unknown", None, 90.0, None),
+        ("", None, 90.0, None),
+        ("12.5 deg 30 min", Some("n"), 90.0, Some(13.0)),            // lower-case ref
+        ("99999999999999999999999 deg", None, 90.0, None),           // absurdly long number
+    ];
+    for (v, r, lim, want) in cases {
+        let (got,): (Option<f64>,) = sqlx::query_as("SELECT gps_coord($1, $2, $3)").bind(*v).bind(*r).bind(*lim).fetch_one(&pool).await.unwrap();
+        match (got, want) {
+            (Some(g), Some(w)) => assert!((g - w).abs() < 1e-5, "{v:?} {r:?}: {g} != {w}"),
+            (g, w) => assert_eq!(g.is_some(), w.is_some(), "{v:?} {r:?}: got {g:?}"),
+        }
+    }
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn search_by_date_does_not_depend_on_session_time_zone(pool: PgPool) {
+    let t = setup(pool.clone()).await;
+    let c = t.admin().await;
+    // 23:30 wall-clock time: in UTC+14 the same instant would already be the next day
+    let id = t.upload(&c, &[("late.jpg", jpeg_gps(61, "2024:07:15 23:30:00", "X", None))], None).await["uploaded"][0].as_i64().unwrap() as i32;
+    let mut conn = pool.acquire().await.unwrap();
+    sqlx::query("SET TIME ZONE 'Pacific/Kiritimati'").execute(&mut *conn).await.unwrap();
+    sqlx::query("UPDATE photos SET title = 'touched' WHERE id = $1").bind(id).execute(&mut *conn).await.unwrap();
+    drop(conn);
+    assert_eq!(t.get("/api/photos?q=2024-07-15", &c).await.json()["total"], 1, "date of the photo itself");
+    assert_eq!(t.get("/api/photos?q=2024-07-16", &c).await.json()["total"], 0, "not the shifted date");
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn statistics_count_gps_like_the_map(pool: PgPool) {
+    let t = setup(pool.clone()).await;
+    let c = t.admin().await;
+    t.upload(&c, &[("ok.jpg", jpeg_gps(71, "2024:01:01 10:00:00", "X", Some(((48, 0, 0), 'N', (17, 0, 0), 'E'))))], None).await;
+    let id = t.upload_one(&c, "broken.png", 72).await as i32;
+    // GPS tag present but unusable (no fix): not on the map, so not counted either
+    sqlx::query(r#"UPDATE photos SET exif = '{"GPSLatitude": "0 deg 0 min 0 sec N", "GPSLongitude": "0 deg 0 min 0 sec E"}' WHERE id = $1"#).bind(id).execute(&pool).await.unwrap();
+    let s = t.get("/api/admin/stats", &c).await.json();
+    assert_eq!(s["totals"]["with_gps"], 1);
+    assert_eq!(t.get("/api/photos/map", &c).await.json()["photos"].as_array().unwrap().len(), 1);
+    assert_eq!(t.get("/api/photos/facets", &c).await.json()["with_gps"], 1);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn map_is_capped_and_says_so(pool: PgPool) {
+    let t = setup(pool.clone()).await;
+    let c = t.admin().await;
+    // 5001 located photos straight in the database (no files needed for the map endpoint)
+    sqlx::query(r#"INSERT INTO photos (owner_id, sha256, original_name, stored_name, mime, size_bytes, exif)
+        SELECT 1, md5(g::text) || md5((g + 1)::text), 'p' || g || '.jpg', 'xx/none', 'image/jpeg', 1,
+               jsonb_build_object('GPSLatitude', (g % 80 + 1)::text || ' deg', 'GPSLatitudeRef', 'N', 'GPSLongitude', '17 deg', 'GPSLongitudeRef', 'E')
+        FROM generate_series(1, 5001) g"#).execute(&pool).await.unwrap();
+    let m = t.get("/api/photos/map", &c).await.json();
+    assert_eq!(m["photos"].as_array().unwrap().len(), 5000);
+    assert_eq!(m["truncated"], true);
+    assert_eq!(t.get("/api/photos/map?q=p17.jpg", &c).await.json()["truncated"], false);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn album_and_no_album_together_give_nothing(pool: PgPool) {
+    let t = setup(pool).await;
+    let c = t.user("combo").await;
+    let alb = t.post("/api/albums", &c, json!({"name": "A"})).await.json()["id"].as_i64().unwrap() as i32;
+    t.upload(&c, &[("in.png", png(81))], Some(alb)).await;
+    t.upload_one(&c, "out.png", 82).await;
+    assert_eq!(t.get(&format!("/api/photos?album={alb}&no_album=true"), &c).await.json()["total"], 0);
+    assert_eq!(t.get(&format!("/api/photos?album={alb}&untagged=true"), &c).await.json()["total"], 1);
 }

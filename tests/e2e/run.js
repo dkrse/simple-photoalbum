@@ -88,6 +88,56 @@ async function uploadGenerated(p, n, { album = null, prefix = 'e2e', wait = true
 }
 const cards = p => p.$$eval('.card', cs => cs.length);
 
+/** Upload JPEGs with real EXIF (date taken, camera make, optional GPS) through the upload dialog code. */
+async function uploadExif(p, items) {
+  await p.evaluate(async items => {
+    const files = [];
+    for (const [k, it] of items.entries()) {
+      const c = document.createElement('canvas'); c.width = 320; c.height = 200;
+      const g = c.getContext('2d'); g.fillStyle = `hsl(${(k * 67 + Math.random() * 360) % 360} 60% 45%)`; g.fillRect(0, 0, 320, 200);
+      g.fillStyle = '#fff'; g.font = '40px sans-serif'; g.fillText(it.name + Math.random().toFixed(5), 10, 110);
+      const jpg = new Uint8Array(await (await new Promise(r => c.toBlob(r, 'image/jpeg', 0.9))).arrayBuffer());
+      // --- little-endian TIFF: IFD0 (Make, ExifIFD, GPS) + Exif IFD (DateTimeOriginal) + GPS IFD ---
+      const b = [], u16 = v => b.push(v & 255, (v >> 8) & 255), u32 = v => b.push(v & 255, (v >> 8) & 255, (v >> 16) & 255, (v >>> 24) & 255);
+      const make = [...new TextEncoder().encode(it.make), 0], date = [...new TextEncoder().encode(it.date), 0];
+      const hasGps = it.lat != null, n0 = hasGps ? 3 : 2;   // no GPS entry at all when there is no position
+      const mk = make.length + (make.length % 2), ifd0 = 8, makeAt = ifd0 + 2 + n0 * 12 + 4, exifAt = makeAt + mk, dateAt = exifAt + 18, gpsAt = dateAt + 20;
+      const latAt = gpsAt + 2 + 4 * 12 + 4, lonAt = latAt + 24;
+      b.push(0x49, 0x49); u16(42); u32(8);
+      u16(n0);
+      u16(0x010f); u16(2); u32(make.length); u32(makeAt);
+      u16(0x8769); u16(4); u32(1); u32(exifAt);
+      if (hasGps) { u16(0x8825); u16(4); u32(1); u32(gpsAt); }
+      u32(0);
+      b.push(...make); if (make.length % 2) b.push(0);
+      u16(1); u16(0x9003); u16(2); u32(20); u32(dateAt); u32(0);
+      b.push(...date);
+      if (it.lat != null) {
+        const dms = x => { x = Math.abs(x); const d = Math.floor(x), m = Math.floor((x - d) * 60), s = Math.round(((x - d) * 60 - m) * 6000); return [d, 1, m, 1, s, 100]; };
+        u16(4);
+        u16(1); u16(2); u32(2); b.push(it.lat < 0 ? 83 : 78, 0, 0, 0);
+        u16(2); u16(5); u32(3); u32(latAt);
+        u16(3); u16(2); u32(2); b.push(it.lon < 0 ? 87 : 69, 0, 0, 0);
+        u16(4); u16(5); u32(3); u32(lonAt);
+        u32(0);
+        dms(it.lat).forEach(u32); dms(it.lon).forEach(u32);
+      }
+      const tiff = new Uint8Array(b), app1 = 2 + 6 + tiff.length;
+      const out = new Uint8Array(jpg.length + 4 + 6 + tiff.length);
+      out.set([0xff, 0xd8, 0xff, 0xe1, app1 >> 8, app1 & 255]); out.set(new TextEncoder().encode('Exif\0\0'), 6); out.set(tiff, 12); out.set(jpg.subarray(2), 12 + tiff.length);
+      files.push(new File([out], it.name + '.jpg', { type: 'image/jpeg' }));
+    }
+    await uploadModal(); await uploadFiles(files);
+  }, items);
+}
+async function freshUser(name) {
+  const admin = await apiLogin('admin', 'admin');
+  await api(admin, '/users', { body: { username: name, password: name + 'pw123' } });
+  const p = await newPage();
+  await login(p, name, name + 'pw123');
+  return p;
+}
+
 // ======================================================================
 // tests
 // ======================================================================
@@ -141,7 +191,7 @@ test('settings: full-width panels, no Save button, changes are saved automatical
     const inner = c.clientWidth - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight);
     return { inner, panels: [...document.querySelectorAll('#content .panel')].map(e => e.getBoundingClientRect().width) };
   });
-  eq(w.panels.length, 4, 'four panels (preferences, slideshow, security, appearance)');
+  eq(w.panels.length, 5, 'five panels (preferences, slideshow, map, security, appearance)');
   w.panels.forEach((pw, i) => assert(Math.abs(pw - w.inner) < 2, `panel ${i} width ${pw} != ${w.inner}`));
 
   // sort: saved on change and applied to the top bar
@@ -902,6 +952,477 @@ test('rotated photo in the grid and in the slideshow', async () => {
   await p.keyboard.press('Escape');
   await pageApi(p, '/photos/' + ph.id, { method: 'PATCH', body: { rotation: ph.rotation || 0 } });
   await pageApi(p, '/me/settings', { method: 'PUT', body: st });
+  await p.close();
+});
+
+test('regression: browser shortcuts (Ctrl/Cmd) and open dialogs never trigger viewer actions', async () => {
+  const p = await newPage();
+  await login(p, 'alice', 'alice123');
+  await p.waitForSelector('.card');
+  const ph = await p.evaluate(() => S.photos[0]);
+  await click(p, '.card[data-i="0"]'); await p.waitForSelector('#rotR');
+  for (const k of ['f', 'r', 's', 'i']) { await p.keyboard.down('Control'); await p.keyboard.press(k); await p.keyboard.up('Control'); }
+  await sleep(500);
+  eq((await pageApi(p, '/photos/' + ph.id)).favorite, ph.favorite, 'Ctrl+F did not toggle the favourite');
+  eq(await p.evaluate(() => [S.rotPending, SS.on, document.querySelector('#lightbox').classList.contains('noinfo')]), [0, false, false], 'Ctrl+R/S/I ignored');
+  // a dialog over the viewer takes the keys
+  await p.evaluate(() => passwordModal()); await p.waitForSelector('#pwForm');
+  await p.$eval('#pwForm input[name=current]', e => e.blur());
+  await p.keyboard.press('r'); await p.keyboard.press('f'); await sleep(300);
+  eq(await p.evaluate(() => S.rotPending), 0, 'no rotation behind the dialog');
+  eq((await pageApi(p, '/photos/' + ph.id)).favorite, ph.favorite, 'no favourite behind the dialog');
+  await p.keyboard.press('Escape');
+  assert(!(await visible(p, '#modal')), 'Esc closes the dialog');
+  assert(await visible(p, '#lightbox'), 'viewer stays open');
+  await p.close();
+});
+
+test('regression: saving one photo keeps the unsaved turn of the next one', async () => {
+  const p = await newPage();
+  await login(p, 'alice', 'alice123');
+  await p.waitForSelector('.card');
+  const id0 = await p.evaluate(() => S.photos[0].id);
+  // slow PATCH responses so the user is already on the next photo when the answer comes
+  await p.setRequestInterception(true);
+  p.on('request', r => { if (r.method() === 'PATCH') setTimeout(() => r.continue().catch(() => {}), 800); else r.continue().catch(() => {}); });
+  await click(p, '.card[data-i="0"]'); await p.waitForSelector('#iForm');
+  await p.$eval('#iForm input[name=title]', e => { e.value = 'Saved first'; });
+  await p.$eval('#iForm', f => f.requestSubmit());
+  await p.keyboard.press('ArrowRight'); await sleep(200);
+  await p.keyboard.press('r');
+  await sleep(1200);   // the save of photo 0 has come back by now
+  eq(await p.evaluate(() => S.rotPending), 90, 'pending turn of the next photo kept');
+  eq(await p.$eval('#lbRot', e => e.style.rotate), ((await p.evaluate(() => S.photos[S.idx].rotation)) + 90) + 'deg', 'still shown turned');
+  assert((await text(p, '#rotNote')).includes('not saved'), 'note still shown');
+  eq((await pageApi(p, '/photos/' + id0)).title, 'Saved first', 'first photo saved');
+  await p.setRequestInterception(false);
+  await p.close();
+});
+
+test('regression: slideshow re-fits a turned photo when the window size changes', async () => {
+  const p = await newPage();
+  await login(p, 'alice', 'alice123');
+  await p.waitForSelector('.card');
+  const ph = await p.evaluate(() => S.photos[0]);
+  const st = await pageApi(p, '/me/settings');
+  await pageApi(p, '/me/settings', { method: 'PUT', body: { ...st, slideshow_effect: 'none', slideshow_interval: 60 } });
+  await pageApi(p, '/photos/' + ph.id, { method: 'PATCH', body: { rotation: ((ph.rotation || 0) + 90) % 360 } });
+  await p.goto(URL); await p.waitForSelector('.card');
+  await click(p, '.card[data-i="0"]'); await p.waitForSelector('#iPlay'); await click(p, '#iPlay');
+  await waitFor(p, () => document.querySelector('.ss-img.show img')?.complete);
+  await p.setViewport({ width: 1000, height: 700 }); await sleep(400);
+  const b = await p.$eval('.ss-img.show img', i => { const r = i.getBoundingClientRect(); return [Math.round(r.left), Math.round(r.top), Math.round(r.width), Math.round(r.height)]; });
+  eq(b, [0, 0, 1000, 700], 'turned box follows the new window size');
+  await p.keyboard.press('Escape');
+  await pageApi(p, '/photos/' + ph.id, { method: 'PATCH', body: { rotation: ph.rotation || 0 } });
+  await pageApi(p, '/me/settings', { method: 'PUT', body: st });
+  await p.close();
+});
+
+test('viewer keeps at most 8 preloaded photos while browsing far', async () => {
+  const p = await newPage();
+  await login(p, 'alice', 'alice123');
+  await p.waitForSelector('.card');
+  await click(p, '.card[data-i="0"]');
+  const n = await p.evaluate(() => S.photos.length);
+  for (let k = 0; k < Math.min(n - 1, 12); k++) { await p.keyboard.press('ArrowRight'); await sleep(60); }
+  assert(await p.evaluate(() => preloaded.size) <= 8, 'preload cache bounded');
+  await p.close();
+});
+
+test('timeline: months by date taken, counts, scrubber jumps', async () => {
+  const p = await freshUser('tina');
+  await uploadExif(p, [
+    { name: 'spring-a', date: '2021:03:10 10:00:00', make: 'Nikon' },
+    { name: 'spring-b', date: '2021:03:25 18:30:00', make: 'Canon' },
+    { name: 'summer', date: '2019:08:01 12:00:00', make: 'Canon' },
+    { name: 'winter', date: '2020:12:24 20:00:00', make: 'Nikon' },
+  ]);
+  await click(p, '#nav a[data-v="timeline"]');
+  await waitFor(p, () => document.querySelectorAll('.tl-month').length === 3 && document.querySelectorAll('#tlScrub a').length === 3);
+  eq(await p.$$eval('.tl-month', s => s.map(x => [x.dataset.m, x.querySelectorAll('.card').length])), [['2021-03', 2], ['2020-12', 1], ['2019-08', 1]], 'months, newest first');
+  assert((await p.$eval('.tl-month h2', h => h.textContent)).includes('2 photos'), 'month header with count');
+  eq(await p.$$eval('#tlScrub b', b => b.map(x => x.textContent)), ['2021', '2020', '2019'], 'years in the scrubber');
+  eq(await p.$eval('#sort', e => e.disabled), true, 'sort fixed to date taken');
+  // inside a month the order is by date taken
+  eq(await p.$$eval('.tl-month[data-m="2021-03"] .card', c => c.map(x => S.photos[+x.dataset.i].original_name)), ['spring-b.jpg', 'spring-a.jpg'], 'order in month');
+  // jump to 2019-08 from the scrubber
+  await click(p, '#tlScrub a[data-jump="2019-08"]'); await sleep(400);
+  const pos = await p.evaluate(() => { const m = document.querySelector('.main'); return [document.querySelector('#m-2019-08').getBoundingClientRect().top, m.scrollTop, m.scrollHeight - m.clientHeight]; });
+  assert(pos[0] < 250 || Math.abs(pos[1] - pos[2]) <= 2, 'scrolled to the month (or to the end of a short page): ' + pos);
+  assert(await p.$eval('#tlScrub a[data-jump="2019-08"]', a => a.classList.contains('on')), 'month highlighted');
+  // the viewer and selection work in the timeline too
+  await click(p, '.tl-month[data-m="2020-12"] .card');
+  assert(await visible(p, '#lightbox'), 'viewer opens from the timeline');
+  await p.keyboard.press('Escape');
+  await p.close();
+});
+
+test('map: photos with GPS as markers, popup opens the photo, filters apply', async () => {
+  const p = await freshUser('mara');
+  await uploadExif(p, [
+    { name: 'bratislava', date: '2022:05:01 10:00:00', make: 'Nikon', lat: 48.1486, lon: 17.1077 },
+    { name: 'kosice', date: '2022:06:01 10:00:00', make: 'Canon', lat: 48.7164, lon: 21.2611 },
+    { name: 'rio', date: '2022:07:01 10:00:00', make: 'Canon', lat: -22.9068, lon: -43.1729 },
+    { name: 'nowhere', date: '2022:08:01 10:00:00', make: 'Canon' },
+  ]);
+  const located = (await pageApi(p, '/photos/map')).photos;
+  eq(located.map(x => x.original_name), ['rio.jpg', 'kosice.jpg', 'bratislava.jpg'], 'only located photos');
+  const rio = located[0];
+  assert(Math.abs(rio.lat + 22.9068) < 1e-3 && Math.abs(rio.lon + 43.1729) < 1e-3, 'south/west coordinates');
+  await click(p, '#nav a[data-v="map"]');
+  await waitFor(p, () => window.L && document.querySelectorAll('.leaflet-marker-icon').length > 0, null, 20000);
+  assert((await text(p, '#mapSub')).startsWith('3 photos with a GPS position'), await text(p, '#mapSub'));
+  // open a popup and the photo from it
+  // zoom in on Rio like a user would, then click its marker
+  await p.evaluate(r => S.map.setView([r.lat, r.lon], 15, { animate: false }), rio);
+  await waitFor(p, () => document.querySelector('.leaflet-marker-icon[title="rio"]'), null, 10000);
+  await click(p, '.leaflet-marker-icon[title="rio"]');
+  await waitFor(p, () => document.querySelector('.leaflet-popup .map-pop'), null, 10000);
+  assert((await text(p, '.leaflet-popup .map-pop b')) === 'rio', 'popup shows the photo');
+  await click(p, '.leaflet-popup [data-open]');
+  await waitFor(p, () => !document.querySelector('#lightbox').classList.contains('hidden'));
+  eq(await p.evaluate(() => S.photos[S.idx].original_name), 'rio.jpg', 'popup opens that photo');
+  await p.keyboard.press('Escape');
+  // search narrows the map
+  await p.$eval('#search', e => { e.value = 'nikon'; e.dispatchEvent(new Event('input')); });
+  await waitFor(p, () => document.querySelector('#mapSub')?.textContent.startsWith('1 photo with'), null, 10000);
+  await p.close();
+});
+
+test('filters: panel, date range, camera, format, album/tags/location, badge, clear', async () => {
+  const p = await freshUser('fred');
+  await uploadExif(p, [
+    { name: 'n1', date: '2024:01:10 10:00:00', make: 'Nikon', lat: 48.1, lon: 17.1 },
+    { name: 'n2', date: '2024:02:10 10:00:00', make: 'Nikon' },
+    { name: 'c1', date: '2023:06:10 10:00:00', make: 'Canon' },
+  ]);
+  await uploadGenerated(p, 1, { prefix: 'plainpng' });
+  await p.goto(URL); await p.waitForSelector('.card');
+  const total = await p.evaluate(() => S.total);
+  eq(total, 4, 'all photos');
+  await click(p, '#filterBtn'); await p.waitForSelector('#filters select[name=camera]');
+  const cams = await p.$$eval('#filters select[name=camera] option', o => o.map(x => x.textContent));
+  assert(cams.includes('Nikon (2)') && cams.includes('Canon (1)') && cams.includes('Unknown (1)'), 'camera choices: ' + cams);
+  const setF = async (name, v) => { await p.evaluate((n, v) => { const e = document.querySelector(`#filters [name=${n}]`); if (e.type === 'checkbox') e.checked = v; else e.value = v; e.dispatchEvent(new Event('change', { bubbles: true })); }, name, v); await waitFor(p, () => !S.loading); await sleep(250); };
+  const shown = () => p.evaluate(() => S.photos.map(x => x.original_name).sort());
+  await setF('camera', 'Nikon');
+  eq(await shown(), ['n1.jpg', 'n2.jpg'], 'camera');
+  eq(await text(p, '#filterCount'), '1', 'badge');
+  await setF('from', '01-02-2024');
+  eq(await shown(), ['n2.jpg'], 'camera + from');
+  eq(await text(p, '#filterCount'), '2', 'badge 2');
+  await setF('from', ''); await setF('camera', '');
+  await setF('has_gps', true);
+  eq(await shown(), ['n1.jpg'], 'with location');
+  await setF('has_gps', false);
+  await setF('mime', 'image/png');
+  eq(await shown(), ['plainpng-1.png'], 'format');
+  await setF('mime', '');
+  // not in an album / without tags
+  const n1 = (await pageApi(p, '/photos?q=n1')).photos[0].id;
+  const alb = (await pageApi(p, '/albums', { body: { name: 'FA' } })).id;
+  await pageApi(p, '/photos/album', { body: { ids: [n1], album_id: alb } });
+  await pageApi(p, '/photos/' + n1, { method: 'PATCH', body: { tags: ['x'] } });
+  await setF('no_album', true);
+  eq((await shown()).length, 3, 'not in an album');
+  await setF('untagged', true);
+  eq((await shown()).length, 3, 'without tags (n1 has a tag and an album)');
+  await setF('to', '01-01-2020');
+  assert((await text(p, '.empty h3')) === 'Nothing found', 'empty state with filters');
+  // filters also apply to the timeline and the export
+  await click(p, '#fClear'); await waitFor(p, () => !S.loading); await sleep(250);
+  eq(await p.evaluate(() => S.total), 4, 'cleared');
+  assert(!(await visible(p, '#filterCount')), 'badge hidden');
+  await setF('camera', 'Canon');
+  await click(p, '#nav a[data-v="timeline"]'); await waitFor(p, () => document.querySelectorAll('.tl-month').length > 0);
+  eq(await p.$$eval('.tl-month', s => s.map(x => x.dataset.m)), ['2023-06'], 'timeline filtered');
+  const zip = await p.evaluate(() => fetch('/api/export?' + listParams()).then(r => r.status));
+  eq(zip, 200, 'export with filters');
+  await p.close();
+});
+
+test('filters: dates are entered and shown as dd-mm-yyyy', async () => {
+  const p = await freshUser('dora');
+  await uploadExif(p, [
+    { name: 'd1', date: '2024:02:01 09:00:00', make: 'Nikon' },
+    { name: 'd2', date: '2024:02:29 23:30:00', make: 'Nikon' },
+    { name: 'd3', date: '2024:03:01 00:10:00', make: 'Nikon' },
+  ]);
+  await p.goto(URL); await p.waitForSelector('.card');
+  await click(p, '#filterBtn'); await p.waitForSelector('#filters input[name=from]');
+  eq(await p.$eval('#filters input[name=from]', e => [e.type, e.placeholder]), ['text', 'dd-mm-yyyy'], 'text field with dd-mm-yyyy hint');
+  const type = async (name, v) => { await p.$eval(`#filters input[name=${name}]`, (e, v) => { e.value = v; e.dispatchEvent(new Event('change', { bubbles: true })); }, v); await waitFor(p, () => !S.loading); await sleep(250); };
+  const shown = () => p.evaluate(() => S.photos.map(x => x.original_name).sort());
+  // other ways of typing are accepted and shown normalised
+  await type('from', '1.2.2024');
+  eq(await p.$eval('#filters input[name=from]', e => e.value), '01-02-2024', 'normalised to dd-mm-yyyy');
+  eq(await p.evaluate(() => S.f.from), '2024-02-01', 'sent to the server as ISO');
+  await type('to', '29-02-2024');
+  eq(await shown(), ['d1.jpg', 'd2.jpg'], 'both ends inclusive (29-02 23:30 included, 01-03 excluded)');
+  // invalid date: refused, marked, previous filter kept
+  await type('to', '31-02-2024');
+  assert(await p.$eval('#filters input[name=to]', e => e.classList.contains('invalid')), 'marked invalid');
+  assert((await toasts(p)).some(t => t.includes('dd-mm-yyyy')), 'hint shown');
+  eq(await p.evaluate(() => S.f.to), '2024-02-29', 'previous value kept');
+  eq(await shown(), ['d1.jpg', 'd2.jpg'], 'list unchanged');
+  await type('to', '');
+  eq(await shown(), ['d1.jpg', 'd2.jpg', 'd3.jpg'], 'empty clears that bound');
+  // values survive closing/reopening the panel, in dd-mm-yyyy
+  await click(p, '#filterBtn'); await click(p, '#filterBtn'); await p.waitForSelector('#filters input[name=from]');
+  eq(await p.$eval('#filters input[name=from]', e => e.value), '01-02-2024', 'shown again as dd-mm-yyyy');
+  await p.close();
+});
+
+test('map works without internet: built-in country map, markers, notice', async () => {
+  const p = await freshUser('olga');
+  await uploadExif(p, [
+    { name: 'paris', date: '2022:05:01 10:00:00', make: 'Nikon', lat: 48.8566, lon: 2.3522 },
+    { name: 'tokyo', date: '2022:06:01 10:00:00', make: 'Nikon', lat: 35.6762, lon: 139.6503 },
+  ]);
+  // cut the internet: every request that does not go to the app fails
+  const app = new globalThis.URL(URL).host, outside = [];
+  await p.setRequestInterception(true);
+  p.on('request', r => { const h = new globalThis.URL(r.url()).host; if (h && h !== app) { outside.push(h); r.abort().catch(() => {}); } else r.continue().catch(() => {}); });
+  await click(p, '#nav a[data-v="map"]');
+  await waitFor(p, () => window.L && document.querySelectorAll('.leaflet-marker-icon').length >= 2, null, 20000);
+  await waitFor(p, () => document.querySelectorAll('.leaflet-base-pane path').length > 50, null, 20000);   // country shapes drawn
+  await waitFor(p, () => !document.querySelector('#mapOffline').classList.contains('hidden'), null, 20000);
+  assert((await text(p, '#mapOffline')).includes('Offline'), 'offline notice');
+  eq([...new Set(outside)], ['tile.openstreetmap.org'], 'only map tiles are fetched from the internet');
+  // the markers still open photos
+  await p.evaluate(() => S.map.setView([48.8566, 2.3522], 12, { animate: false }));
+  await waitFor(p, () => document.querySelector('.leaflet-marker-icon[title="paris"]'), null, 10000);
+  await click(p, '.leaflet-marker-icon[title="paris"]');
+  await waitFor(p, () => document.querySelector('.leaflet-popup [data-open]'));
+  await click(p, '.leaflet-popup [data-open]');
+  await waitFor(p, () => !document.querySelector('#lightbox').classList.contains('hidden'));
+  await p.setRequestInterception(false);
+  await p.close();
+});
+
+test('the whole app runs without internet (all scripts and styles are local)', async () => {
+  const p = await newPage();
+  const app = new globalThis.URL(URL).host, outside = [], failedLocal = [], errors = [];
+  await p.setRequestInterception(true);
+  p.on('request', r => { const h = new globalThis.URL(r.url()).host; if (h && h !== app) { outside.push(r.url()); r.abort().catch(() => {}); } else r.continue().catch(() => {}); });
+  p.on('requestfailed', r => { if (new globalThis.URL(r.url()).host === app) failedLocal.push(r.url()); });
+  p.on('response', r => { if (new globalThis.URL(r.url()).host === app && r.status() >= 500) failedLocal.push(r.status() + ' ' + r.url()); });
+  p.on('pageerror', e => errors.push(e.message));
+  await login(p, 'alice', 'alice123');
+  await p.waitForSelector('.card');
+  for (const v of ['timeline', 'favorites', 'albums', 'settings', 'photos']) { await click(p, `#nav a[data-v="${v}"]`); await sleep(600); }
+  await click(p, '#filterBtn'); await sleep(400);
+  await p.waitForSelector('.card');
+  await click(p, '.card[data-i="0"]'); await sleep(800);
+  await click(p, '#iExif'); await sleep(400);
+  await click(p, '#iPlay'); await sleep(1200); await p.keyboard.press('Escape');
+  await click(p, '#lbClose');
+  await click(p, '#uploadBtn'); await sleep(400); await p.keyboard.press('Escape');
+  await click(p, '#nav a[data-v="map"]'); await sleep(2500);
+  eq(errors, [], 'no script errors');
+  eq(failedLocal, [], 'every local request worked');
+  assert(outside.every(u => u.startsWith('https://tile.openstreetmap.org/')), 'nothing but map tiles from outside: ' + outside.filter(u => !u.startsWith('https://tile.openstreetmap.org/')).slice(0, 3));
+  await p.setRequestInterception(false);
+  await p.close();
+});
+
+test('regression: a slow photo list never draws over the page the user went to', async () => {
+  const p = await newPage();
+  await login(p, 'alice', 'alice123');
+  await p.waitForSelector('.card');
+  await p.setRequestInterception(true);
+  p.on('request', r => { if (r.url().includes('/api/photos?')) setTimeout(() => r.continue().catch(() => {}), 1200); else r.continue().catch(() => {}); });
+  for (const target of ['albums', 'settings', 'map']) {
+    await click(p, '#nav a[data-v="photos"]');          // starts a slow list request
+    await sleep(100);
+    await click(p, `#nav a[data-v="${target}"]`);        // ... and the user moves on
+    await sleep(1800);                                  // the list answer arrives now
+    const h1 = await text(p, '#content h1');
+    eq(h1, { albums: 'Albums', settings: 'Settings', map: 'Map' }[target], `${target} page stays`);
+  }
+  await p.setRequestInterception(false);
+  await p.close();
+});
+
+test('map source in Settings: offline map never contacts the internet, online uses OpenStreetMap', async () => {
+  const p = await freshUser('mona');
+  await uploadExif(p, [
+    { name: 'vienna', date: '2022:05:01 10:00:00', make: 'Nikon', lat: 48.2082, lon: 16.3738 },
+    { name: 'oslo', date: '2022:06:01 10:00:00', make: 'Nikon', lat: 59.9139, lon: 10.7522 },
+  ]);
+  // count (and cut) every request that leaves the app, so the test doesn't depend on the internet
+  const app = new globalThis.URL(URL).host, outside = [];
+  await p.setRequestInterception(true);
+  p.on('request', r => { const h = new globalThis.URL(r.url()).host; if (h && h !== app) { outside.push(h); r.abort().catch(() => {}); } else r.continue().catch(() => {}); });
+  // Settings: the new panel, saved on change
+  await click(p, '#nav a[data-v="settings"]');
+  await p.waitForSelector('#mapForm select[name=map_mode]');
+  eq(await p.$eval('#mapForm select[name=map_mode]', e => e.value), 'online', 'online by default');
+  await p.select('#mapForm select[name=map_mode]', 'offline');
+  await waitFor(p, () => [...document.querySelectorAll('.toast')].some(t => t.textContent === 'Saved'));
+  eq((await pageApi(p, '/me/settings')).map_mode, 'offline', 'stored');
+  // offline map: built-in shapes, markers, no tiles at all, no "can't load tiles" note
+  await click(p, '#nav a[data-v="map"]');
+  await waitFor(p, () => window.L && document.querySelectorAll('.leaflet-marker-icon').length >= 2 && document.querySelectorAll('.leaflet-base-pane path').length > 50, null, 20000);
+  await sleep(1500);
+  eq(await p.$eval('#map', e => e.dataset.mode), 'offline', 'offline mode');
+  eq(outside.length, 0, 'no request to the internet: ' + [...new Set(outside)]);
+  eq(await p.$$eval('.leaflet-tile', t => t.length), 0, 'no tile images');
+  assert(!(await exists(p, '#mapOffline')), 'no fallback note in offline mode');
+  assert((await text(p, '.leaflet-control-attribution')).includes('offline map'), 'attribution says offline');
+  eq(await p.evaluate(() => S.map.getMaxZoom()), 10, 'zoom limited to what the built-in map can show');
+  // markers and the viewer still work
+  await p.evaluate(() => S.map.setView([48.2082, 16.3738], 10, { animate: false }));
+  await waitFor(p, () => document.querySelector('.leaflet-marker-icon[title="vienna"]'));
+  await click(p, '.leaflet-marker-icon[title="vienna"]');
+  await waitFor(p, () => document.querySelector('.leaflet-popup [data-open]'));
+  await click(p, '.leaflet-popup [data-open]');
+  await waitFor(p, () => !document.querySelector('#lightbox').classList.contains('hidden'));
+  await p.keyboard.press('Escape');
+  // switch back to online in Settings: the map asks OpenStreetMap for tiles again
+  await click(p, '#nav a[data-v="settings"]'); await p.waitForSelector('#mapForm');
+  await p.select('#mapForm select[name=map_mode]', 'online');
+  await waitFor(p, async () => true); await sleep(600);
+  eq((await pageApi(p, '/me/settings')).map_mode, 'online', 'stored');
+  await click(p, '#nav a[data-v="map"]');
+  await waitFor(p, () => document.querySelector('#map')?.dataset.mode === 'online', null, 20000);
+  await sleep(1500);
+  assert(outside.includes('tile.openstreetmap.org'), 'online mode requests OpenStreetMap tiles');
+  eq([...new Set(outside)], ['tile.openstreetmap.org'], 'and nothing else from outside');
+  await p.setRequestInterception(false);
+  await p.close();
+});
+
+test('regression: date taken is the camera time, not shifted by the browser time zone', async () => {
+  const p = await freshUser('zara');
+  await p.emulateTimezone('Europe/Bratislava');   // UTC+1 in winter, +2 in summer
+  await uploadExif(p, [{ name: 'evening', date: '2024:07:15 19:20:00', make: 'Nikon' }]);
+  await p.goto(URL); await p.waitForSelector('.card');
+  assert((await text(p, '.card .ov small')).includes('19:20'), 'card: ' + (await text(p, '.card .ov small')));
+  await click(p, '.card[data-i="0"]'); await p.waitForSelector('.meta');
+  const taken = await p.$$eval('.meta dt', dts => dts.find(d => d.textContent === 'Taken').nextElementSibling.textContent);
+  assert(taken.includes('Jul 15, 2024') && taken.includes('19:20'), 'viewer: ' + taken);
+  await p.close();
+});
+
+test('regression: timeline month counts follow the active filter', async () => {
+  const p = await freshUser('tara');
+  await uploadExif(p, [
+    { name: 'a', date: '2021:03:10 10:00:00', make: 'Nikon' },
+    { name: 'b', date: '2021:03:11 10:00:00', make: 'Canon' },
+    { name: 'c', date: '2021:03:12 10:00:00', make: 'Canon' },
+  ]);
+  await click(p, '#nav a[data-v="timeline"]');
+  await waitFor(p, () => document.querySelector('.tl-month h2 small')?.textContent === '3 photos');
+  await click(p, '#filterBtn'); await p.waitForSelector('#filters select[name=camera]');
+  await p.select('#filters select[name=camera]', 'Canon');
+  await waitFor(p, () => document.querySelectorAll('.tl-month .card').length === 2);
+  await waitFor(p, () => document.querySelector('.tl-month h2 small')?.textContent === '2 photos', null, 5000);
+  eq(await p.$$eval('.tl-month h2 small', x => x.length), 1, 'one count per header');
+  await p.close();
+});
+
+test('regression: quick search changes on the map end with the newest result, one map', async () => {
+  const p = await freshUser('mila');
+  await uploadExif(p, [
+    { name: 'graz', date: '2022:05:01 10:00:00', make: 'Nikon', lat: 47.07, lon: 15.44 },
+    { name: 'brno', date: '2022:05:02 10:00:00', make: 'Canon', lat: 49.19, lon: 16.61 },
+  ]);
+  await pageApi(p, '/me/settings', { method: 'PUT', body: { ...(await pageApi(p, '/me/settings')), map_mode: 'offline' } });
+  await p.evaluate(async () => { S.settings = await api('/me/settings'); });
+  await click(p, '#nav a[data-v="map"]');
+  await waitFor(p, () => document.querySelectorAll('.leaflet-marker-icon').length >= 2, null, 20000);
+  // the first map request (search "nikon") is slow; the user already typed "canon"
+  await p.setRequestInterception(true);
+  p.on('request', r => { if (r.url().includes('/api/photos/map') && r.url().includes('q=nikon')) setTimeout(() => r.continue().catch(() => {}), 1500); else r.continue().catch(() => {}); });
+  await p.$eval('#search', e => { e.value = 'nikon'; e.dispatchEvent(new Event('input')); });
+  await sleep(450);
+  await p.$eval('#search', e => { e.value = 'canon'; e.dispatchEvent(new Event('input')); });
+  await sleep(3000);
+  eq(await p.evaluate(() => S.photos.map(x => x.original_name)), ['brno.jpg'], 'newest search wins');
+  assert((await text(p, '#mapSub')).startsWith('1 photo with'), await text(p, '#mapSub'));
+  eq(await p.$$eval('.leaflet-container', c => c.length), 1, 'exactly one map');
+  eq((await toasts(p)).filter(t => /already initialized|error/i.test(t)), [], 'no errors');
+  await p.setRequestInterception(false);
+  await p.close();
+});
+
+test('regression: deleting from the map viewer keeps the map (position, other markers)', async () => {
+  const p = await freshUser('dana');
+  await uploadExif(p, [
+    { name: 'lyon', date: '2022:05:01 10:00:00', make: 'Nikon', lat: 45.76, lon: 4.84 },
+    { name: 'turin', date: '2022:05:02 10:00:00', make: 'Nikon', lat: 45.07, lon: 7.69 },
+  ]);
+  await pageApi(p, '/me/settings', { method: 'PUT', body: { ...(await pageApi(p, '/me/settings')), map_mode: 'offline' } });
+  await p.evaluate(async () => { S.settings = await api('/me/settings'); });
+  await click(p, '#nav a[data-v="map"]');
+  await waitFor(p, () => document.querySelectorAll('.leaflet-marker-icon').length >= 2, null, 20000);
+  await p.evaluate(() => { S.map.setView([45.4, 6.2], 8, { animate: false }); window.__map = S.map; });
+  await waitFor(p, () => document.querySelector('.leaflet-marker-icon[title="lyon"]'));
+  await click(p, '.leaflet-marker-icon[title="lyon"]');
+  await waitFor(p, () => document.querySelector('.leaflet-popup [data-open]'));
+  await click(p, '.leaflet-popup [data-open]');
+  await waitFor(p, () => S.photos[S.idx]?.original_name === 'lyon.jpg');
+  await sleep(800);   // the popup's auto-pan animation has finished
+  const before = await p.evaluate(() => [S.map.getZoom(), +S.map.getCenter().lat.toFixed(3), +S.map.getCenter().lng.toFixed(3)]);   // after the popup's auto-pan
+  await click(p, '#iDel'); await sleep(800);
+  eq(await p.evaluate(() => S.map === window.__map), true, 'same map, not rebuilt');
+  eq(await p.evaluate(() => [S.map.getZoom(), +S.map.getCenter().lat.toFixed(3), +S.map.getCenter().lng.toFixed(3)]), before, 'position kept');
+  eq(await p.evaluate(() => S.photos.map(x => x.original_name)), ['turin.jpg'], 'photo list updated');
+  await waitFor(p, () => !document.querySelector('.leaflet-marker-icon[title="lyon"]') && document.querySelector('.leaflet-marker-icon[title="turin"]'));
+  // the remaining marker still opens the right photo
+  await click(p, '.leaflet-marker-icon[title="turin"]');
+  await waitFor(p, () => document.querySelector('.leaflet-popup [data-open]'));
+  await click(p, '.leaflet-popup [data-open]');
+  await waitFor(p, () => S.photos[S.idx]?.original_name === 'turin.jpg');
+  assert((await text(p, '#mapSub')).startsWith('1 photo with'), await text(p, '#mapSub'));
+  await p.close();
+});
+
+test('regression: an invalid date shows the filter that is really active', async () => {
+  const p = await freshUser('ivo');
+  await uploadExif(p, [{ name: 'x', date: '2024:02:10 10:00:00', make: 'N' }]);
+  await p.goto(URL); await p.waitForSelector('.card');
+  await click(p, '#filterBtn'); await p.waitForSelector('#filters input[name=from]');
+  const type = async v => { await p.$eval('#filters input[name=from]', (e, v) => { e.value = v; e.dispatchEvent(new Event('change', { bubbles: true })); }, v); await sleep(400); };
+  await type('01-02-2024');
+  await type('45-99-2024');
+  eq(await p.$eval('#filters input[name=from]', e => e.value), '01-02-2024', 'the active value is shown again');
+  eq(await p.evaluate(() => S.f.from), '2024-02-01', 'filter unchanged');
+  await p.close();
+});
+
+test('regression: a jump in the timeline stops when the user switches view', async () => {
+  const p = await newPage();
+  await login(p, 'alice', 'alice123');
+  await click(p, '#nav a[data-v="timeline"]'); await p.waitForSelector('.tl-month');
+  const pages = [];
+  p.on('request', r => { const u = r.url(); if (u.includes('/api/photos?') && /[?&]page=[1-9]/.test(u)) pages.push(u); });
+  // pretend there are many more pages and jump to a month that never comes
+  await p.evaluate(() => { S.hasMore = true; jumpToMonth('1900-01'); });
+  await sleep(150);
+  await click(p, '#nav a[data-v="favorites"]');
+  const at = pages.length;
+  await sleep(1500);
+  assert(pages.length - at <= 1, `kept loading after leaving the timeline: ${pages.length - at} more pages`);
+  eq(await text(p, '#content h1'), 'Favorites', 'favorites stay');
+  await p.close();
+});
+
+test('regression: quick settings changes (accent + map) are both kept', async () => {
+  const p = await freshUser('sami');
+  await click(p, '#nav a[data-v="settings"]'); await p.waitForSelector('#mapForm');
+  // slow down saves so they overlap
+  await p.setRequestInterception(true);
+  p.on('request', r => { if (r.method() === 'PUT') setTimeout(() => r.continue().catch(() => {}), 500); else r.continue().catch(() => {}); });
+  await click(p, '#swatches [data-acc="teal"]');
+  await p.select('#mapForm select[name=map_mode]', 'offline');
+  await p.select('#prefForm select[name=paging]', 'pages');
+  await sleep(2500);
+  const st = await pageApi(p, '/me/settings');
+  eq([st.accent, st.map_mode, st.paging], ['teal', 'offline', 'pages'], 'all three changes stored');
+  await p.setRequestInterception(false);
   await p.close();
 });
 

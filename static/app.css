@@ -219,6 +219,34 @@ a.btn.primary{color:var(--on-accent)}
 .fx-none .show{opacity:1}
 .fx-none .enter,.fx-none .leave{opacity:0}
 .slideshow.paused .ss-img{animation-play-state:paused}
+/* filters */
+.filter-btn{display:inline-flex;align-items:center;gap:6px}
+.filter-btn.on{border-color:var(--accent);color:var(--accent)}
+.badge-n{min-width:18px;height:18px;border-radius:9px;background:var(--accent);color:var(--on-accent);font-size:11px;display:grid;place-items:center;padding:0 5px}
+.filters{position:sticky;top:69px;z-index:4;display:flex;flex-wrap:wrap;gap:12px;align-items:end;padding:12px 28px;background:var(--glass);backdrop-filter:blur(16px);border-bottom:1px solid var(--line)}
+.filters label{min-width:150px;flex:0 1 190px}
+.filters .check{min-width:0;flex:0 0 auto;padding-bottom:10px}
+.filters .btn{margin-left:auto}
+/* timeline */
+.timeline{padding-right:86px}
+.tl-month{margin-bottom:26px;scroll-margin-top:140px}
+.tl-month h2{position:sticky;top:69px;z-index:3;margin:0 0 12px;padding:8px 0;font-size:18px;letter-spacing:-.01em;background:linear-gradient(var(--bg) 70%,transparent)}
+.tl-month h2 small{color:var(--muted);font-weight:500;font-size:12px;margin-left:8px}
+.tl-scrub{position:fixed;right:18px;top:205px;bottom:30px;width:70px;overflow:auto;display:flex;flex-direction:column;gap:2px;font-size:11px;z-index:5;scrollbar-width:none}
+.tl-scrub b{color:var(--text);margin:8px 0 2px;font-size:12px}
+.tl-scrub a{color:var(--muted);cursor:pointer;padding:2px 6px;border-radius:6px;text-decoration:none}
+.tl-scrub a:hover{color:var(--text);background:var(--panel2)}
+.tl-scrub a.on{color:var(--on-accent);background:var(--accent)}
+/* map */
+.map{height:calc(100vh - 220px);min-height:360px;border-radius:var(--r);overflow:hidden;border:1px solid var(--line);background:var(--panel2)}
+.map.leaflet-container{background:#a9c7e6}   /* sea colour of the offline base map (beats leaflet.css) */
+.map-note{margin:8px 0 0;font-size:12px}
+input.invalid{border-color:#ff5d7a;box-shadow:0 0 0 3px #ff5d7a33}
+.map-pop{display:grid;gap:6px;width:180px}
+.map-pop img{width:180px;height:120px;object-fit:cover;border-radius:8px;cursor:pointer}
+.map-pop b{font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.map-pop small{color:#666}
+@media (max-width:900px){.timeline{padding-right:0}.tl-scrub{display:none}.filters{top:62px;padding:10px 12px}}
 @media (max-width:900px){.stat-grid{grid-template-columns:1fr}}
 @media (max-width:900px){
   .app{grid-template-columns:1fr}
