@@ -313,7 +313,8 @@ async function renderInfo() {
   const camera = [p.camera_make, p.camera_model].filter(Boolean).join(' ');
   $('#lbInfo').innerHTML = `
     <div class="actions" style="justify-content:space-between">
-      <button class="btn sm ${p.favorite ? 'primary' : ''}" id="iFav">♥ ${p.favorite ? 'Favorited' : 'Favorite'}</button>
+      <div class="actions"><button class="btn sm ${p.favorite ? 'primary' : ''}" id="iFav">♥ ${p.favorite ? 'Favorited' : 'Favorite'}</button>
+      <button class="btn sm primary" id="iPlay">▶ Slideshow</button></div>
       <span class="muted">${S.idx + 1} / ${S.photos.length}${S.hasMore ? '+' : ''}</span></div>
     <h2>${esc(p.title || p.original_name)}</h2>
     ${p.tags.length ? `<div class="tags">${p.tags.map(t => `<span class="tag" data-tag="${esc(t)}">#${esc(t)}</span>`).join('')}</div>` : ''}
@@ -341,6 +342,7 @@ async function renderInfo() {
       <button class="btn sm danger" id="iDel">Delete</button>
     </div>
     <div id="exifBox"></div>`;
+  $('#iPlay').onclick = () => startSlideshow(S.idx);
   $('#iExif').onclick = safe(async () => {
     const box = $('#exifBox');
     if (box.innerHTML) { box.innerHTML = ''; $('#iExif').textContent = 'ⓘ Show EXIF'; return; }
@@ -439,6 +441,14 @@ function renderSettings() {
           <option value="pages" ${st.paging === 'pages' ? 'selected' : ''}>Numbered pages</option></select></label>
       </form>
       <p class="muted hint">Changes are saved automatically.</p></div>
+    <div class="panel full"><h3>Slideshow</h3>
+      <form id="slideForm" class="prefs" onsubmit="return false">
+        <label>Animation<select name="slideshow_effect">${Object.entries(EFFECT_LABELS).map(([k, v]) =>
+          `<option value="${k}" ${k === st.slideshow_effect ? 'selected' : ''}>${v}</option>`).join('')}</select></label>
+        <label>Seconds per photo<input name="slideshow_interval" type="number" min="1" max="120" value="${st.slideshow_interval}"></label>
+        <label class="check"><input type="checkbox" name="slideshow_progress" ${st.slideshow_progress ? 'checked' : ''}> Show progress bar (time to the next photo)</label>
+      </form>
+      <p class="muted hint">Start a slideshow from the photo viewer with <b>▶ Slideshow</b> or the <kbd>S</kbd> key.</p></div>
     <div class="panel full"><h3>Security</h3><button class="btn" id="pwBtn">${ico('lock', 16)} Change password</button></div>
     <div class="panel full"><h3>Appearance</h3>
       <label style="margin-bottom:10px">Accent color</label>
@@ -453,24 +463,25 @@ function renderSettings() {
     toast(`Accent color: ${ACCENTS[b.dataset.acc][2]}`);
   }));
   $('#pwBtn').onclick = passwordModal;
-  // auto-save on every change (number field: on blur / Enter)
-  const form = $('#prefForm');
-  form.onchange = async e => {
-    const f = new FormData(form), size = +f.get('page_size');
-    if (!Number.isInteger(size) || size < 1 || size > 500) {
-      form.page_size.value = S.settings.page_size;
-      return toast('Photos per page must be between 1 and 500', true);
-    }
+  // auto-save on every change (number fields: on blur / Enter)
+  const forms = [$('#prefForm'), $('#slideForm')];
+  const revert = () => forms.forEach(f => [...f.elements].forEach(el => { if (!el.name) return; if (el.type === 'checkbox') el.checked = S.settings[el.name]; else el.value = S.settings[el.name]; }));
+  const save = async e => {
+    const v = Object.fromEntries(forms.flatMap(f => [...new FormData(f)]));
+    v.slideshow_progress = $('#slideForm').slideshow_progress.checked;   // unchecked boxes are missing from FormData
+    const size = +v.page_size, secs = +v.slideshow_interval;
+    if (!Number.isInteger(size) || size < 1 || size > 500) { revert(); return toast('Photos per page must be between 1 and 500', true); }
+    if (!Number.isInteger(secs) || secs < 1 || secs > 120) { revert(); return toast('Seconds per photo must be between 1 and 120', true); }
     try {
-      S.settings = await api('/me/settings', {method:'PUT', body:{...S.settings, sort:f.get('sort'), page_size:size, paging:f.get('paging')}});
+      S.settings = await api('/me/settings', {method:'PUT', body:{...S.settings, ...v, page_size:size, slideshow_interval:secs}});
       if (e.target.name === 'sort') { S.sort = S.settings.sort; $('#sort').value = S.sort; }
       toast('Saved');
-    } catch (err) {
-      toast(err.message, true);
-      form.sort.value = S.settings.sort; form.page_size.value = S.settings.page_size; form.paging.value = S.settings.paging;
-    }
+    } catch (err) { toast(err.message, true); revert(); }
   };
-  form.page_size.onkeydown = e => { if (e.key === 'Enter') e.target.blur(); };
+  forms.forEach(f => {
+    f.onchange = save;
+    f.querySelectorAll('input[type=number]').forEach(i => i.onkeydown = e => { if (e.key === 'Enter') e.target.blur(); });
+  });
 }
 function passwordModal() {
   openModal(`<h2>Change password</h2>
@@ -490,6 +501,91 @@ function passwordModal() {
     } catch (err) { $('#pwErr').textContent = err.message; }
   };
 }
+
+/* ---------- slideshow ---------- */
+const EFFECT_LABELS = {fade:'Fade', slide:'Slide', zoom:'Zoom', kenburns:'Ken Burns (slow pan & zoom)', none:'None (cut)'};
+const SS = { on:false, idx:0, paused:false, elapsed:0, last:0, raf:0, cur:0, hideT:0, busy:false };
+const ssLayers = () => [$('#ssA'), $('#ssB')];
+const ssUrl = p => `/api/photos/${p.id}/file`;
+function startSlideshow(from) {
+  if (!S.photos.length) return;
+  const st = S.settings;
+  SS.on = true; SS.paused = false; SS.idx = Math.max(0, from); SS.elapsed = 0; SS.cur = 0;
+  const el = $('#slideshow');
+  el.className = 'slideshow fx-' + (st.slideshow_effect || 'fade') + (st.slideshow_progress === false ? ' noprogress' : '');
+  el.style.setProperty('--dur', (st.slideshow_interval + 1.5) + 's');
+  ssLayers().forEach(l => { l.className = 'ss-img'; l.removeAttribute('src'); });
+  $('#ssPlay').textContent = '❚❚';
+  document.documentElement.requestFullscreen?.().catch(() => {});
+  ssShow(SS.idx, 1);
+  ssWake();
+  SS.last = performance.now(); cancelAnimationFrame(SS.raf); SS.raf = requestAnimationFrame(ssTick);
+}
+function stopSlideshow() {
+  if (!SS.on) return;
+  SS.on = false; cancelAnimationFrame(SS.raf); clearTimeout(SS.hideT);
+  $('#slideshow').classList.add('hidden');
+  if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+  if (!$('#lightbox').classList.contains('hidden')) openLightbox(SS.idx);   // viewer continues at the last slide
+}
+function togglePause() {
+  SS.paused = !SS.paused;
+  $('#ssPlay').textContent = SS.paused ? '▶' : '❚❚';
+  $('#slideshow').classList.toggle('paused', SS.paused);
+  ssWake();
+}
+function ssTick(now) {
+  if (!SS.on) return;
+  if (!SS.paused && !SS.busy) SS.elapsed += now - SS.last;
+  SS.last = now;
+  const total = S.settings.slideshow_interval * 1000;
+  $('#ssProg').style.width = Math.min(100, SS.elapsed / total * 100) + '%';
+  if (SS.elapsed >= total) ssGo(1);
+  SS.raf = requestAnimationFrame(ssTick);
+}
+async function ssGo(dir) {
+  if (SS.busy) return;
+  let n = SS.idx + dir;
+  if (n >= S.photos.length && S.hasMore && S.settings.paging !== 'pages') { SS.busy = true; await loadPhotos(false); SS.busy = false; }
+  n = (n + S.photos.length) % S.photos.length;   // loop around
+  SS.elapsed = 0;
+  ssShow(n, dir);
+}
+async function ssShow(i, dir) {
+  const p = S.photos[i]; if (!p) return;
+  SS.idx = i; SS.busy = true;
+  const [inc, out] = SS.cur ? ssLayers() : ssLayers().reverse();
+  const img = new Image(); img.src = ssUrl(p);
+  try { await img.decode(); } catch {}
+  if (!SS.on) return;
+  $('#slideshow').classList.toggle('back', dir < 0);
+  inc.style.setProperty('--kx', (Math.random() * 6 - 3).toFixed(1) + '%');
+  inc.style.setProperty('--ky', (Math.random() * 6 - 3).toFixed(1) + '%');
+  inc.className = 'ss-img enter'; inc.src = img.src;
+  void inc.offsetWidth;                              // restart the CSS transition
+  inc.className = 'ss-img show';
+  if (out.getAttribute('src')) out.className = 'ss-img leave';
+  SS.cur = 1 - SS.cur;
+  $('#ssTitle').textContent = p.title || p.original_name;
+  $('#ssInfo').textContent = `${i + 1} / ${S.total ?? S.photos.length}`;
+  SS.busy = false;
+  const next = S.photos[(i + 1) % S.photos.length];   // preload the next photo
+  if (next) new Image().src = ssUrl(next);
+}
+function ssWake() {   // show controls, hide them again after a few idle seconds
+  const el = $('#slideshow');
+  el.classList.remove('idle'); clearTimeout(SS.hideT);
+  SS.hideT = setTimeout(() => { if (!SS.paused) el.classList.add('idle'); }, 2500);
+}
+$('#slideshow').addEventListener('mousemove', ssWake);
+$('#ssPlay').onclick = togglePause;
+$('#ssNext').onclick = () => ssGo(1);
+$('#ssPrev').onclick = () => ssGo(-1);
+$('#ssExit').onclick = stopSlideshow;
+$('.ss-stage').onclick = togglePause;
+$('#lbPlay').onclick = e => { e.stopPropagation(); startSlideshow(S.idx); };
+// leaving browser fullscreen (Esc is taken by the browser there) also ends the slideshow
+document.addEventListener('fullscreenchange', () => { if (!document.fullscreenElement && SS.on) stopSlideshow(); });
 
 /* ---------- statistics (admin) ---------- */
 function bars(rows, label, value, fmt = v => v) {
@@ -634,7 +730,15 @@ $('#menuBtn').onclick = () => $('.sidebar').classList.toggle('open');
 if (localStorage.theme) document.documentElement.dataset.theme = localStorage.theme;
 document.addEventListener('keydown', e => {
   const typing = /INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName);
+  if (SS.on) {
+    if (e.key === 'Escape') stopSlideshow();
+    else if (e.key === ' ' || e.key === 'k') { e.preventDefault(); togglePause(); }
+    else if (e.key === 'ArrowRight') ssGo(1);
+    else if (e.key === 'ArrowLeft') ssGo(-1);
+    return;
+  }
   if (!$('#lightbox').classList.contains('hidden')) {
+    if (e.key === 's' && !typing) return startSlideshow(S.idx);
     if (e.key === 'Escape') closeLightbox();
     if (typing) return;
     if (e.key === 'ArrowLeft') step(-1); if (e.key === 'ArrowRight') step(1);

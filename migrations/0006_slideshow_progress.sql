@@ -1,0 +1,1 @@
+ALTER TABLE users ADD COLUMN slideshow_progress BOOLEAN NOT NULL DEFAULT TRUE;

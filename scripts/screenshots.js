@@ -46,9 +46,11 @@ const imgs = p => p.waitForFunction(() => [...document.images].filter(i => i.off
   await nav('albums'); await p.screenshot({path: OUT + 'albums.png'});
   await p.click('#uploadBtn'); await sleep(700); await p.screenshot({path: OUT + 'upload.png'});
   await p.keyboard.press('Escape'); await sleep(300);
-  await nav('statistics'); await p.screenshot({path: OUT + 'statistics.png', fullPage: true});
+  // the page scrolls inside .main, so use a tall window to capture whole pages
+  const tall = async (file, h) => { await p.setViewport({width: 1440, height: h}); await sleep(500); await p.screenshot({path: OUT + file}); await p.setViewport({width: 1440, height: 900}); };
+  await nav('statistics'); await tall('statistics.png', 1750);
   await nav('users'); await p.screenshot({path: OUT + 'users.png'});
-  await nav('settings'); await p.screenshot({path: OUT + 'settings.png'});
+  await nav('settings'); await tall('settings.png', 1020);
   await p.click('#pwBtn'); await sleep(500); await p.screenshot({path: OUT + 'password.png'});
   await p.keyboard.press('Escape');
 

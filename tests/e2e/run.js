@@ -141,7 +141,7 @@ test('settings: full-width panels, no Save button, changes are saved automatical
     const inner = c.clientWidth - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight);
     return { inner, panels: [...document.querySelectorAll('#content .panel')].map(e => e.getBoundingClientRect().width) };
   });
-  eq(w.panels.length, 3, 'three panels');
+  eq(w.panels.length, 4, 'four panels (preferences, slideshow, security, appearance)');
   w.panels.forEach((pw, i) => assert(Math.abs(pw - w.inner) < 2, `panel ${i} width ${pw} != ${w.inner}`));
 
   // sort: saved on change and applied to the top bar
@@ -323,6 +323,102 @@ test('viewer: details panel toggle, EXIF on demand, wheel zoom', async () => {
   assert(scale > 1.5, 'zoomed in, scale=' + scale);
   await p.keyboard.press('Escape');
   assert(!(await visible(p, '#lightbox')), 'viewer closed');
+  await p.close();
+});
+
+test('settings: slideshow animation and interval are saved automatically', async () => {
+  const p = await newPage();
+  await login(p, 'alice', 'alice123');
+  await click(p, '#nav a[data-v="settings"]');
+  await p.waitForSelector('#slideForm');
+  const effects = await p.$$eval('#slideForm select[name=slideshow_effect] option', o => o.map(x => x.value));
+  eq(effects, ['fade', 'slide', 'zoom', 'kenburns', 'none'], 'animation choices');
+  eq(await p.$eval('#slideForm input[name=slideshow_interval]', e => e.value), '5', 'default interval');
+  await p.select('#slideForm select[name=slideshow_effect]', 'kenburns');
+  await sleep(600);
+  await p.$eval('#slideForm input[name=slideshow_interval]', e => { e.value = ''; });
+  await p.type('#slideForm input[name=slideshow_interval]', '9');
+  await p.keyboard.press('Enter');
+  await sleep(600);
+  let st = await pageApi(p, '/me/settings');
+  eq([st.slideshow_effect, st.slideshow_interval], ['kenburns', 9], 'saved');
+  // invalid interval is refused
+  await p.$eval('#slideForm input[name=slideshow_interval]', e => { e.value = '0'; e.dispatchEvent(new Event('change', { bubbles: true })); });
+  await sleep(500);
+  eq(await p.$eval('#slideForm input[name=slideshow_interval]', e => e.value), '9', 'reverted');
+  assert((await toasts(p)).some(t => t.includes('between 1 and 120')), 'error toast');
+  // progress bar checkbox
+  eq(await p.$eval('#slideForm input[name=slideshow_progress]', e => e.checked), true, 'progress bar on by default');
+  await click(p, '#slideForm input[name=slideshow_progress]');
+  await sleep(600);
+  eq((await pageApi(p, '/me/settings')).slideshow_progress, false, 'progress bar off saved');
+  st = await pageApi(p, '/me/settings');
+  eq([st.slideshow_effect, st.slideshow_interval], ['kenburns', 9], 'other slideshow values kept');
+  // other settings are not touched by slideshow changes
+  eq((await pageApi(p, '/me/settings')).page_size, 60, 'page size unchanged');
+  await pageApi(p, '/me/settings', { method: 'PUT', body: { ...st, slideshow_effect: 'fade', slideshow_interval: 5, slideshow_progress: true } });
+  await p.close();
+});
+
+test('slideshow: starts from the viewer, advances by itself, pause, navigation, exit', async () => {
+  const p = await newPage();
+  await login(p, 'alice', 'alice123');
+  const st = { ...(await pageApi(p, '/me/settings')), slideshow_progress: true };
+  await pageApi(p, '/me/settings', { method: 'PUT', body: { ...st, slideshow_effect: 'slide', slideshow_interval: 1 } });
+  await p.goto(URL); await waitFor(p, () => document.querySelectorAll('.card').length >= 3);
+  const n = await p.evaluate(() => S.photos.length);
+  await click(p, '.card[data-i="1"]');
+  await p.waitForSelector('#iPlay');
+  eq(await text(p, '#iPlay'), '▶ Slideshow', 'button in the viewer');
+  await click(p, '#iPlay');
+  assert(await visible(p, '#slideshow'), 'slideshow visible');
+  assert(await p.$eval('#slideshow', e => e.classList.contains('fx-slide')), 'animation from settings');
+  // covers the whole window
+  const r = await p.$eval('#slideshow', e => { const b = e.getBoundingClientRect(); return [b.width, b.height]; });
+  eq(r, [1440, 900], 'full window');
+  eq(await p.evaluate(() => SS.idx), 1, 'starts at the opened photo');
+  await waitFor(p, () => document.querySelector('.ss-img.show')?.getAttribute('src'));
+  // advances automatically after ~1 s
+  await waitFor(p, () => SS.idx === 2, null, 5000);
+  await waitFor(p, () => document.querySelector('#ssInfo').textContent.startsWith('3 /'), null, 5000);   // counter follows
+  // pause: nothing moves
+  await p.keyboard.press('Space');
+  eq(await text(p, '#ssPlay'), '▶', 'pause icon');
+  const paused = await p.evaluate(() => SS.idx);
+  await sleep(2000);
+  eq(await p.evaluate(() => SS.idx), paused, 'paused');
+  // manual navigation and wrap-around
+  await p.keyboard.press('ArrowLeft'); await sleep(300);
+  eq(await p.evaluate(() => SS.idx), paused - 1, 'previous');
+  await p.evaluate(() => ssGo(-(SS.idx + 1))); await sleep(300);
+  eq(await p.evaluate(() => SS.idx), n - 1, 'wraps to the last photo');
+  await p.keyboard.press('Space');
+  eq(await text(p, '#ssPlay'), '❚❚', 'playing again');
+  // Esc ends it; the viewer shows the photo the slideshow stopped at
+  await p.keyboard.press('Escape'); await sleep(300);
+  assert(!(await visible(p, '#slideshow')), 'slideshow closed');
+  assert(await visible(p, '#lightbox'), 'back in the viewer');
+  eq(await p.evaluate(() => S.idx), await p.evaluate(() => SS.idx), 'viewer synced to last slide');
+  // progress bar visible by default, hidden when switched off in settings
+  await p.keyboard.press('s'); await sleep(300);
+  assert(await visible(p, '.ss-bar'), 'progress bar shown');
+  await p.keyboard.press('Escape'); await sleep(200);
+  await pageApi(p, '/me/settings', { method: 'PUT', body: { ...st, slideshow_effect: 'slide', slideshow_interval: 1, slideshow_progress: false } });
+  await p.evaluate(async () => { S.settings = await api('/me/settings'); });
+  await p.keyboard.press('s'); await sleep(300);
+  assert(await visible(p, '#slideshow'), 'slideshow running');
+  assert(!(await visible(p, '.ss-bar')), 'progress bar hidden');
+  await p.keyboard.press('Escape'); await sleep(200);
+  // keyboard shortcut S in the viewer + every animation renders a visible photo
+  for (const fx of ['fade', 'zoom', 'kenburns', 'none']) {
+    await pageApi(p, '/me/settings', { method: 'PUT', body: { ...st, slideshow_effect: fx, slideshow_interval: 1 } });
+    await p.evaluate(async () => { S.settings = await api('/me/settings'); });
+    await p.keyboard.press('s');
+    await waitFor(p, () => { const i = document.querySelector('.ss-img.show'); return i && i.getAttribute('src') && +getComputedStyle(i).opacity > 0.5; }, null, 5000);
+    assert(await p.$eval('#slideshow', (e, fx) => e.classList.contains('fx-' + fx), fx), fx + ' class');
+    await p.keyboard.press('Escape'); await sleep(200);
+  }
+  await pageApi(p, '/me/settings', { method: 'PUT', body: st });
   await p.close();
 });
 

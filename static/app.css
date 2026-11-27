@@ -86,6 +86,7 @@ kbd{font-size:11px;border:1px solid var(--line);border-radius:6px;padding:1px 6p
 .panel .hint{margin:12px 0 0;font-size:12px}
 .panel h3{margin:0 0 14px}
 .form-row{display:flex;gap:10px;align-items:end;flex-wrap:wrap}.form-row>label{flex:1;min-width:160px}
+input[type=checkbox]{accent-color:var(--accent);width:16px;height:16px}
 .check{display:flex;align-items:center;gap:8px;flex-direction:row;color:var(--text);font-size:14px}.check input{width:auto}
 table{width:100%;border-collapse:collapse}
 th,td{text-align:left;padding:10px 8px;border-bottom:1px solid var(--line)}
@@ -140,7 +141,7 @@ th{font-size:12px;color:var(--muted);font-weight:600}
 .selecting .card{cursor:pointer}
 .selsep{width:1px;height:22px;background:var(--line)}
 .select.sm{padding:6px 10px;font-size:12px;max-width:220px}
-.selbar{position:fixed;bottom:24px;left:50%;transform:translateX(-50%);z-index:40;display:flex;gap:10px;align-items:center;padding:10px 14px;border-radius:16px;background:var(--glass);backdrop-filter:blur(16px);border:1px solid var(--line);box-shadow:0 20px 50px #0008;flex-wrap:wrap;justify-content:center;max-width:calc(100vw - 24px)}
+.selbar{position:fixed;bottom:24px;left:0;right:0;margin:0 auto;width:max-content;z-index:40;display:flex;gap:10px;align-items:center;padding:10px 14px;border-radius:16px;background:var(--glass);backdrop-filter:blur(16px);border:1px solid var(--line);box-shadow:0 20px 50px #0008;flex-wrap:wrap;justify-content:center;max-width:calc(100vw - 24px)}
 .exif{display:grid;grid-template-columns:auto 1fr;gap:4px 12px;font-size:12px;padding:10px;border-radius:10px;background:var(--panel2)}
 .exif dt{color:var(--muted)}.exif dd{margin:0;word-break:break-word}
 .tiles{display:grid;grid-template-columns:repeat(auto-fill,minmax(170px,1fr));gap:12px;margin-bottom:20px}
@@ -163,6 +164,44 @@ a.btn.primary{color:var(--on-accent)}
 .swatch{width:42px;height:42px;border-radius:12px;border:2px solid transparent;cursor:pointer;background:linear-gradient(135deg,var(--c1),var(--c2));transition:.15s;position:relative}
 .swatch:hover{transform:scale(1.08)}.swatch.on{border-color:var(--text);box-shadow:0 0 0 3px var(--bg) inset}
 .swatch.on::after{content:"✓";position:absolute;inset:0;display:grid;place-items:center;color:#fff;font-weight:800;text-shadow:0 1px 3px #0008}
+.lb-play{position:absolute;top:14px;right:58px;color:#fff;font-size:15px}
+/* slideshow */
+.slideshow{position:fixed;inset:0;z-index:90;background:#000;overflow:hidden;color:#fff;--dur:6.5s}
+.slideshow.idle{cursor:none}
+.ss-stage{position:absolute;inset:0}
+.ss-img{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;opacity:0;will-change:opacity,transform}
+.ss-title{position:absolute;left:28px;bottom:74px;font-size:15px;font-weight:600;text-shadow:0 1px 6px #000;transition:opacity .4s;max-width:70%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ss-ctrl{position:absolute;left:50%;bottom:22px;transform:translateX(-50%);display:flex;align-items:center;gap:8px;padding:8px 12px;border-radius:999px;background:#0008;backdrop-filter:blur(12px);transition:opacity .4s}
+.ss-btn{border:0;background:transparent;color:#fff;width:38px;height:38px;border-radius:50%;font-size:22px;cursor:pointer;display:grid;place-items:center}
+.ss-btn:hover{background:#fff2}.ss-btn.big{width:46px;height:46px;font-size:17px;background:var(--accent)}
+.ss-info{font-size:12px;opacity:.8;padding:0 8px;font-variant-numeric:tabular-nums}
+.ss-bar{position:absolute;left:0;right:0;bottom:0;height:3px;background:#fff1}
+.ss-bar i{display:block;height:100%;width:0;background:linear-gradient(90deg,var(--accent),var(--accent2))}
+.slideshow.idle .ss-ctrl,.slideshow.idle .ss-title{opacity:0}
+.slideshow.paused .ss-bar i{opacity:.4}
+.slideshow.noprogress .ss-bar{display:none}
+.prefs .check{align-self:end;padding-bottom:10px}
+/* animations: .enter = start state of the incoming photo, .show = on screen, .leave = outgoing */
+.fx-fade .enter{opacity:0}
+.fx-fade .show{opacity:1;transition:opacity 1s ease}
+.fx-fade .leave{opacity:0;transition:opacity 1s ease}
+.fx-slide .ss-img{opacity:1}
+.fx-slide .ss-img:not([src]){opacity:0}
+.fx-slide .enter{transform:translateX(100%)}
+.fx-slide.back .enter{transform:translateX(-100%)}
+.fx-slide .show{transform:none;transition:transform .8s cubic-bezier(.2,.75,.2,1)}
+.fx-slide .leave{transform:translateX(-100%);transition:transform .8s cubic-bezier(.2,.75,.2,1)}
+.fx-slide.back .leave{transform:translateX(100%)}
+.fx-zoom .enter{opacity:0;transform:scale(1.18)}
+.fx-zoom .show{opacity:1;transform:none;transition:opacity .9s ease,transform .9s cubic-bezier(.2,.75,.2,1)}
+.fx-zoom .leave{opacity:0;transform:scale(.9);transition:opacity .9s ease,transform .9s ease}
+@keyframes kenburns{from{transform:scale(1)}to{transform:scale(1.14) translate(var(--kx),var(--ky))}}
+.fx-kenburns .enter{opacity:0}
+.fx-kenburns .show{opacity:1;transition:opacity 1.5s ease;animation:kenburns var(--dur) linear forwards}
+.fx-kenburns .leave{opacity:0;transition:opacity 1.5s ease;animation:kenburns var(--dur) linear forwards}
+.fx-none .show{opacity:1}
+.fx-none .enter,.fx-none .leave{opacity:0}
+.slideshow.paused .ss-img{animation-play-state:paused}
 @media (max-width:900px){.stat-grid{grid-template-columns:1fr}}
 @media (max-width:900px){
   .app{grid-template-columns:1fr}

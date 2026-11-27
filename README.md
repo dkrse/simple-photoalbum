@@ -8,13 +8,13 @@ The database holds all metadata, including the original file name and the extens
 
 | | |
 |---|---|
-| ![Library](docs/screenshots/library.png) **Library**: masonry grid of all photos | ![Viewer](docs/screenshots/viewer.png) **Viewer**: photo with the details panel |
+| ![Library](docs/screenshots/library.png) **Library**: masonry grid of all photos | ![Viewer](docs/screenshots/viewer.png) **Viewer**: photo with the details panel, favorite and slideshow buttons |
 | ![EXIF](docs/screenshots/exif.png) **EXIF**: full EXIF, shown on demand | ![Zoom](docs/screenshots/zoom.png) **Zoom**: mouse-wheel zoom and drag to pan, panel hidden |
-| ![Search](docs/screenshots/search.png) **Search** in metadata and EXIF | ![Select](docs/screenshots/select.png) **Selection** for ZIP export |
+| ![Search](docs/screenshots/search.png) **Search** in metadata and EXIF | ![Select](docs/screenshots/select.png) **Selection**: move to an album, export as ZIP, or delete |
 | ![Albums](docs/screenshots/albums.png) **Albums** with covers and ZIP export | ![Upload](docs/screenshots/upload.png) **Upload**: drag & drop, HEIC supported |
-| ![Upload progress](docs/screenshots/upload-progress.png) **Upload progress**: one progress ring, the album can be changed during the upload | |
+| ![Upload progress](docs/screenshots/upload-progress.png) **Upload progress**: one progress ring, the album can be changed during the upload | ![Slideshow](docs/screenshots/slideshow.png) **Slideshow**: full screen, with the animation and interval set in Settings |
 | ![Statistics](docs/screenshots/statistics.png) **Statistics** (admin only) | ![Users](docs/screenshots/users.png) **Users** (admin only) |
-| ![Settings](docs/screenshots/settings.png) **Settings**: sorting, paging, accent color | ![Password](docs/screenshots/password.png) **Password change** in a dialog |
+| ![Settings](docs/screenshots/settings.png) **Settings**: sorting, paging, slideshow and accent color, all saved automatically | ![Password](docs/screenshots/password.png) **Password change** in a dialog |
 | ![Light theme](docs/screenshots/light.png) **Light theme** | ![Login](docs/screenshots/login.png) **Sign in** |
 
 <p align="center"><img src="docs/screenshots/mobile.png" width="300" alt="Mobile"><br><b>Mobile</b></p>
@@ -29,6 +29,7 @@ The database holds all metadata, including the original file name and the extens
 - **ZIP export:** export the current view or search, an album, or selected photos.
 - **Bulk actions on selected photos:** move them to a chosen album (or take them out of an album) in one step, export them as a ZIP, or **delete** them (you are asked to confirm).
 - **Viewer:** full-screen view, arrow keys, mouse-wheel zoom, drag to pan, and a details panel you can hide.
+- **Slideshow:** start it from the viewer with **▶ Slideshow** or the `S` key. Photos play in full screen, starting from the open photo and wrapping around at the end. The animation (fade, slide, zoom, Ken Burns, none), the time per photo (1–120 s) and whether to show the progress bar are set per user in Settings. While it plays: Space pauses, ←/→ go back and forward, Esc exits. The controls hide when the mouse is idle, and a bar at the bottom shows the time left.
 - **Users:**
   - a default `admin` account is created on first start,
   - the admin adds and deletes users and resets their passwords,
@@ -186,8 +187,8 @@ The database lives in the Docker volume `pgdata`. Database migrations in `migrat
 There are two test suites:
 
 ```bash
-docker compose run --rm test                 # backend: 37 Rust unit and API tests
-docker compose --profile e2e run --rm e2e    # frontend: 13 browser end-to-end tests
+docker compose run --rm test                 # backend: 38 Rust unit and API tests
+docker compose --profile e2e run --rm e2e    # frontend: 15 browser end-to-end tests
 docker compose --profile e2e rm -sf db-e2e app-e2e   # stop the e2e stack afterwards
 ```
 
@@ -195,7 +196,7 @@ docker compose --profile e2e rm -sf db-e2e app-e2e   # stop the e2e stack afterw
 
 The test container includes libheif, so the HEIC tests run too.
 Every integration test uses `#[sqlx::test]`, which creates and later drops its own temporary database. The `photos` database and your photo files are never touched.
-There are 37 tests: unit tests for EXIF and date parsing, HEIC detection, file names, passwords and disk usage, and API tests for:
+There are 38 tests: unit tests for EXIF and date parsing, HEIC detection, file names, passwords and disk usage, and API tests for:
 
 - authentication and sessions,
 - user management,
@@ -205,7 +206,7 @@ There are 37 tests: unit tests for EXIF and date parsing, HEIC detection, file n
 - EXIF and orientation, and HEIC,
 - search,
 - pagination and random order,
-- settings,
+- settings, including the slideshow animation, interval and progress bar,
 - albums, including moving photos in bulk,
 - ZIP export,
 - statistics.
@@ -222,6 +223,7 @@ The images used in the tests are generated in the browser. Every test runs in it
 - upload: the progress ring with no per-file list, the dialog closing by itself, duplicates, and changing the album during an upload (with a slowed-down network),
 - selection: the Select / Unselect toggle, moving to an album and back out, and deleting,
 - viewer: hiding the details panel, EXIF on demand, and mouse-wheel zoom,
+- slideshow: start from the viewer, full window, automatic advance, pause, navigation and wrap-around, exit back to the viewer, all 5 animations, the progress bar switched on and off, and auto-saved settings,
 - the statistics page for admins.
 
 A full run takes about 30 s, plus the time to start the stack.
@@ -234,7 +236,7 @@ The project layout:
 src/main.rs        server: routes, auth, photos, albums, EXIF, export, statistics
 src/tests.rs       backend test suite
 tests/e2e/run.js   browser end-to-end tests
-scripts/           screenshots.js: regenerates docs/screenshots
+scripts/           screenshots.js and seed-demo.js: regenerate docs/screenshots
 migrations/        SQL migrations (run on startup)
 static/            frontend (vanilla HTML/CSS/JS, no build step)
 Dockerfile         multi-stage build (rust → debian-slim + libheif)
@@ -245,15 +247,29 @@ The frontend is served from `static/`. After changing it, rebuild the image: `do
 
 ### Regenerating screenshots
 
-With the app running, use headless Chrome through Docker:
+Screenshots are taken from the **isolated e2e instance** filled with demo photos, never from the production library, so private photos of real users stay out of the docs:
 
 ```bash
-docker run --rm --network host -u root \
+# 1. start the isolated stack (in-memory database, temporary photo directory)
+docker compose build app
+docker compose --profile e2e up -d db-e2e app-e2e
+
+# 2. fill it with demo photos: put the images into ./demo-photos first
+docker compose --profile e2e run --rm --no-deps \
+  -v $PWD/scripts:/s:ro -v $PWD/demo-photos:/seed/files:ro e2e node /s/seed-demo.js
+#    → prints "photos N M51 id X"
+
+# 3. take the screenshots (VIEW_PHOTO_ID = the photo opened in the viewer)
+docker compose --profile e2e run --rm --no-deps -u root \
   -v $PWD/scripts:/w:ro -v $PWD/docs/screenshots:/out \
-  -e NODE_PATH=/home/pptruser/node_modules -e PUPPETEER_CACHE_DIR=/home/pptruser/.cache/puppeteer \
-  -e APP_PASS=admin -e VIEW_PHOTO_ID=13 \
-  ghcr.io/puppeteer/puppeteer:latest node /w/screenshots.js
+  -e APP_URL=http://app-e2e:5104/ -e VIEW_PHOTO_ID=12 \
+  -e PUPPETEER_CACHE_DIR=/home/pptruser/.cache/puppeteer e2e node /w/screenshots.js
+
+# 4. clean up
+docker compose --profile e2e rm -sf db-e2e app-e2e
 ```
+
+`slideshow.png` and `upload-progress.png` were taken by hand and are not produced by the script.
 
 ### API overview
 

@@ -55,9 +55,24 @@
     <img id="lbImg" alt="">
     <button class="lb-nav next" id="lbNext">›</button>
     <button class="icon-btn lb-close" id="lbClose" title="Close (Esc)">✕</button>
+    <button class="icon-btn lb-play" id="lbPlay" title="Start slideshow (s)">▶</button>
     <button class="icon-btn lb-toggle" id="lbToggle" title="Show / hide details (i)">◨</button>
   </div>
   <aside class="lb-info" id="lbInfo"></aside>
+</div>
+
+<!-- Slideshow -->
+<div id="slideshow" class="slideshow hidden">
+  <div class="ss-stage"><img class="ss-img" id="ssA" alt=""><img class="ss-img" id="ssB" alt=""></div>
+  <div class="ss-title" id="ssTitle"></div>
+  <div class="ss-ctrl">
+    <button class="ss-btn" id="ssPrev" title="Previous (←)">‹</button>
+    <button class="ss-btn big" id="ssPlay" title="Pause / play (Space)">❚❚</button>
+    <button class="ss-btn" id="ssNext" title="Next (→)">›</button>
+    <span class="ss-info" id="ssInfo"></span>
+    <button class="ss-btn" id="ssExit" title="Exit (Esc)">✕</button>
+  </div>
+  <div class="ss-bar"><i id="ssProg"></i></div>
 </div>
 
 <!-- Modal -->

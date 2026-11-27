@@ -211,7 +211,8 @@ async fn user_changes_own_password(pool: PgPool) {
 async fn settings_roundtrip_and_validation(pool: PgPool) {
     let t = setup(pool).await;
     let u = t.user("sam").await;
-    let ok = json!({"sort": "random", "page_size": 24, "paging": "pages", "accent": "teal"});
+    let ok = json!({"sort": "random", "page_size": 24, "paging": "pages", "accent": "teal",
+                    "slideshow_effect": "kenburns", "slideshow_interval": 8, "slideshow_progress": false});
     assert_eq!(t.call(Method::PUT, "/api/me/settings", Some(&u), Some(ok.clone())).await.status, StatusCode::OK);
     assert_eq!(t.get("/api/me/settings", &u).await.json(), ok);
     for bad in [
@@ -219,6 +220,9 @@ async fn settings_roundtrip_and_validation(pool: PgPool) {
         json!({"sort": "added", "page_size": 0, "paging": "pages", "accent": "teal"}),
         json!({"sort": "added", "page_size": 24, "paging": "x", "accent": "teal"}),
         json!({"sort": "added", "page_size": 24, "paging": "pages", "accent": "#ff0000"}),
+        json!({"sort": "added", "page_size": 24, "paging": "pages", "accent": "teal", "slideshow_effect": "spin"}),
+        json!({"sort": "added", "page_size": 24, "paging": "pages", "accent": "teal", "slideshow_interval": 0}),
+        json!({"sort": "added", "page_size": 24, "paging": "pages", "accent": "teal", "slideshow_interval": 121}),
     ] {
         assert_eq!(t.call(Method::PUT, "/api/me/settings", Some(&u), Some(bad)).await.status, StatusCode::BAD_REQUEST);
     }
@@ -866,4 +870,31 @@ async fn bulk_delete_respects_ownership(pool: PgPool) {
     // album counts follow
     let st = t.get("/api/admin/stats", &admin).await.json();
     assert_eq!(st["totals"]["photos"], 0);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn slideshow_settings_defaults_and_all_effects(pool: PgPool) {
+    let t = setup(pool).await;
+    let u = t.user("sly").await;
+    let me = t.get("/api/me", &u).await.json();
+    assert_eq!(me["settings"]["slideshow_effect"], "fade");
+    assert_eq!(me["settings"]["slideshow_interval"], 5);
+    assert_eq!(me["settings"]["slideshow_progress"], true);
+    for (effect, secs) in [("fade", 1), ("slide", 3), ("zoom", 10), ("kenburns", 60), ("none", 120)] {
+        let body = json!({"sort": "added", "page_size": 60, "paging": "infinite", "accent": "violet",
+                          "slideshow_effect": effect, "slideshow_interval": secs});
+        assert_eq!(t.call(Method::PUT, "/api/me/settings", Some(&u), Some(body)).await.status, StatusCode::OK, "{effect}");
+        let s = t.get("/api/me/settings", &u).await.json();
+        assert_eq!((s["slideshow_effect"].as_str(), s["slideshow_interval"].as_i64()), (Some(effect), Some(secs)));
+    }
+    // older clients that don't send slideshow fields get the defaults
+    let old = json!({"sort": "added", "page_size": 60, "paging": "infinite", "accent": "violet"});
+    let r = t.call(Method::PUT, "/api/me/settings", Some(&u), Some(old)).await.json();
+    assert_eq!((r["slideshow_effect"].as_str(), r["slideshow_progress"].as_bool()), (Some("fade"), Some(true)));
+    // the progress bar can be switched off and on
+    for on in [false, true] {
+        let body = json!({"sort": "added", "page_size": 60, "paging": "infinite", "accent": "violet", "slideshow_progress": on});
+        t.call(Method::PUT, "/api/me/settings", Some(&u), Some(body)).await;
+        assert_eq!(t.get("/api/me/settings", &u).await.json()["slideshow_progress"], on);
+    }
 }

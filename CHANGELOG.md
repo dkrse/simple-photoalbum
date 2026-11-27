@@ -4,6 +4,32 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and the project follows [Semantic Versioning](https://semver.org/).
 
+## [0.10.0] - 2026-11-27
+### Added
+- Slideshow setting **"Show progress bar (time to the next photo)"**, a checkbox in Settings → Slideshow (migration `0006`, `slideshow_progress`, on by default). When it is off, the time bar at the bottom of the slideshow is hidden.
+- Tests: the Rust slideshow test also checks the default value and switching the bar off and on. The e2e tests check that the checkbox is saved and that the bar is shown or hidden in the slideshow.
+- `scripts/seed-demo.js`: fills the isolated e2e instance with demo photos, so screenshots never show private photos of real users.
+### Changed
+- The 15 original screenshots in the README were retaken with the current UI: Unselect, selection bar with Move and Delete, Slideshow button in the viewer, settings with auto-save and the slideshow panel. They come from the isolated instance with demo astro photos. The statistics and settings screenshots now show the whole page.
+- Checkboxes use the accent color.
+### Fixed
+- The selection bar wrapped onto two lines even on wide screens, because it was centred with `left: 50%` and so only had half the window width. It now fits on one line and wraps only on small screens.
+- The e2e tests set the slideshow settings they need, so they no longer depend on the order the tests run in.
+
+## [0.9.1] - 2026-11-27
+### Changed
+- The **▶ Slideshow** button in the viewer moved to the top of the details panel, next to **♥ Favorite**.
+### Fixed
+- The e2e slideshow test now waits for the counter to update, so it no longer fails depending on timing.
+
+## [0.9.0] - 2026-11-27
+### Added
+- **Slideshow.** Start it from the viewer with the **▶ Slideshow** button (in the details panel or at the top right of the photo) or the `S` key. Photos play in full screen (browser fullscreen), starting from the open photo and wrapping around at the end. With infinite scroll, more photos are loaded as needed.
+  - Controls: pause and play (Space or clicking the photo), previous and next (←/→), exit (Esc or ✕). The controls and the title hide when the mouse is idle. A bar at the bottom shows the time left for the current photo. The next photo is loaded in advance.
+  - When the slideshow ends, the viewer stays on the last photo shown.
+- **Slideshow settings** for each user (migration `0005`): animation (`fade`, `slide`, `zoom`, `kenburns`, `none`) and time per photo (1–120 s, default 5). They are saved automatically like the other settings.
+- Tests: Rust `slideshow_settings_defaults_and_all_effects` plus validation cases (38 in total). Two browser tests for the slideshow and its settings (15 in total). New screenshot `slideshow.png`.
+
 ## [0.8.0] - 2026-11-27
 ### Changed
 - **Settings:** the panels span the full width of the page, and the preferences sit side by side. There is no **Save preferences** button any more: every change is saved right away and confirmed with "Saved". The page size is saved on blur or Enter. Invalid values are refused and the field goes back to the saved value.

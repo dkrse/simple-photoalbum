@@ -370,12 +370,24 @@ struct Settings {
     paging: String,
     #[serde(default = "default_accent")]
     accent: String,
+    #[serde(default = "default_effect")]
+    slideshow_effect: String,
+    /// seconds between photos
+    #[serde(default = "default_interval")]
+    slideshow_interval: i32,
+    /// show the time bar at the bottom of the slideshow
+    #[serde(default = "default_true")]
+    slideshow_progress: bool,
 }
+fn default_true() -> bool { true }
 fn default_accent() -> String { "violet".into() }
+fn default_effect() -> String { "fade".into() }
+fn default_interval() -> i32 { 5 }
+const EFFECTS: &[&str] = &["fade", "slide", "zoom", "kenburns", "none"];
 const ACCENTS: &[&str] = &["violet", "blue", "cyan", "teal", "green", "amber", "orange", "rose", "red", "slate"];
 
 async fn load_settings(st: &AppState, id: i32) -> R<Settings> {
-    Ok(sqlx::query_as("SELECT sort, page_size, paging, accent FROM users WHERE id = $1").bind(id).fetch_one(&st.db).await?)
+    Ok(sqlx::query_as("SELECT sort, page_size, paging, accent, slideshow_effect, slideshow_interval, slideshow_progress FROM users WHERE id = $1").bind(id).fetch_one(&st.db).await?)
 }
 
 async fn get_settings(State(st): State<AppState>, user: User) -> R<Json<Settings>> {
@@ -395,8 +407,18 @@ async fn put_settings(State(st): State<AppState>, user: User, Json(b): Json<Sett
     if !ACCENTS.contains(&b.accent.as_str()) {
         return Err(bad("Invalid accent color"));
     }
-    sqlx::query("UPDATE users SET sort = $1, page_size = $2, paging = $3, accent = $4 WHERE id = $5")
-        .bind(&b.sort).bind(b.page_size).bind(&b.paging).bind(&b.accent).bind(user.id)
+    if !EFFECTS.contains(&b.slideshow_effect.as_str()) {
+        return Err(bad("Invalid slideshow animation"));
+    }
+    if !(1..=120).contains(&b.slideshow_interval) {
+        return Err(bad("Slideshow interval must be between 1 and 120 seconds"));
+    }
+    sqlx::query(
+        "UPDATE users SET sort = $1, page_size = $2, paging = $3, accent = $4, slideshow_effect = $5, slideshow_interval = $6,
+         slideshow_progress = $7 WHERE id = $8",
+    )
+        .bind(&b.sort).bind(b.page_size).bind(&b.paging).bind(&b.accent)
+        .bind(&b.slideshow_effect).bind(b.slideshow_interval).bind(b.slideshow_progress).bind(user.id)
         .execute(&st.db).await?;
     Ok(Json(b))
 }
