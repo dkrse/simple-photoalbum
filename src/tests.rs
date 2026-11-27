@@ -1,0 +1,779 @@
+//! Tests. Integration tests use `#[sqlx::test]`, which creates a fresh, migrated
+//! database for every test (needs DATABASE_URL). Run with: `docker compose run --rm test`
+use super::*;
+use axum::{body::Body, http::{Method, Request}};
+use http_body_util::BodyExt;
+use tower::ServiceExt;
+
+// ---------------- helpers ----------------
+struct T {
+    app: Router,
+    dir: PathBuf,
+}
+impl Drop for T {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+struct Resp {
+    status: StatusCode,
+    headers: axum::http::HeaderMap,
+    body: Vec<u8>,
+}
+impl Resp {
+    fn json(&self) -> Value {
+        serde_json::from_slice(&self.body).unwrap_or(Value::Null)
+    }
+}
+
+async fn setup(pool: PgPool) -> T {
+    ensure_admin(&pool, "admin").await.unwrap();
+    let dir = std::env::temp_dir().join(format!("pa-test-{}", hex::encode(rand::random::<[u8; 8]>())));
+    std::fs::create_dir_all(&dir).unwrap();
+    T { app: build_app(AppState { db: pool, dir: dir.clone() }), dir }
+}
+
+fn png(seed: u8) -> Vec<u8> {
+    let img = image::RgbImage::from_fn(16, 12, |x, y| image::Rgb([seed, (x * 10) as u8, (y * 10) as u8]));
+    let mut out = Cursor::new(Vec::new());
+    img.write_to(&mut out, image::ImageFormat::Png).unwrap();
+    out.into_inner()
+}
+
+impl T {
+    async fn send(&self, req: Request<Body>) -> Resp {
+        let r = self.app.clone().oneshot(req).await.unwrap();
+        let (status, headers) = (r.status(), r.headers().clone());
+        let body = r.into_body().collect().await.unwrap().to_bytes().to_vec();
+        Resp { status, headers, body }
+    }
+    async fn call(&self, m: Method, uri: &str, cookie: Option<&str>, body: Option<Value>) -> Resp {
+        let mut b = Request::builder().method(m).uri(uri);
+        if let Some(c) = cookie {
+            b = b.header(header::COOKIE, c);
+        }
+        let req = match body {
+            Some(v) => b.header(header::CONTENT_TYPE, "application/json").body(Body::from(v.to_string())).unwrap(),
+            None => b.body(Body::empty()).unwrap(),
+        };
+        self.send(req).await
+    }
+    async fn get(&self, uri: &str, c: &str) -> Resp {
+        self.call(Method::GET, uri, Some(c), None).await
+    }
+    async fn post(&self, uri: &str, c: &str, v: Value) -> Resp {
+        self.call(Method::POST, uri, Some(c), Some(v)).await
+    }
+    async fn login(&self, u: &str, p: &str) -> String {
+        let r = self.call(Method::POST, "/api/login", None, Some(json!({"username": u, "password": p}))).await;
+        assert_eq!(r.status, StatusCode::OK, "login {u}");
+        let sc = r.headers.get(header::SET_COOKIE).unwrap().to_str().unwrap();
+        sc.split(';').next().unwrap().to_string()
+    }
+    async fn admin(&self) -> String {
+        self.login("admin", "admin").await
+    }
+    /// creates a user via the admin API and returns its session cookie
+    async fn user(&self, name: &str) -> String {
+        let a = self.admin().await;
+        let r = self.post("/api/users", &a, json!({"username": name, "password": "secret1"})).await;
+        assert_eq!(r.status, StatusCode::OK);
+        self.login(name, "secret1").await
+    }
+    async fn upload(&self, c: &str, files: &[(&str, Vec<u8>)], album: Option<i32>) -> Value {
+        let r = self.upload_raw(c, files, album).await;
+        assert_eq!(r.status, StatusCode::OK);
+        r.json()
+    }
+    async fn upload_raw(&self, c: &str, files: &[(&str, Vec<u8>)], album: Option<i32>) -> Resp {
+        let boundary = "XBOUNDARY1234";
+        let mut body = Vec::new();
+        if let Some(a) = album {
+            body.extend(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"album_id\"\r\n\r\n{a}\r\n").as_bytes());
+        }
+        for (n, d) in files {
+            body.extend(
+                format!("--{boundary}\r\nContent-Disposition: form-data; name=\"files\"; filename=\"{n}\"\r\nContent-Type: application/octet-stream\r\n\r\n")
+                    .as_bytes(),
+            );
+            body.extend(d);
+            body.extend(b"\r\n");
+        }
+        body.extend(format!("--{boundary}--\r\n").as_bytes());
+        let req = Request::post("/api/photos")
+            .header(header::COOKIE, c)
+            .header(header::CONTENT_TYPE, format!("multipart/form-data; boundary={boundary}"))
+            .body(Body::from(body))
+            .unwrap();
+        self.send(req).await
+    }
+    async fn upload_one(&self, c: &str, name: &str, seed: u8) -> i64 {
+        self.upload(c, &[(name, png(seed))], None).await["uploaded"][0].as_i64().expect("uploaded")
+    }
+}
+
+// ---------------- unit tests ----------------
+#[test]
+fn parses_exif_dates() {
+    for s in ["2024-07-15 10:20:30", "2024:07:15 10:20:30", "2024.07.15 10:20:30", "2024/07/15 10:20:30"] {
+        assert_eq!(parse_dt(s).unwrap().to_rfc3339(), "2024-07-15T10:20:30+00:00", "{s}");
+    }
+    assert!(parse_dt("not a date").is_none());
+}
+
+#[test]
+fn detects_heif() {
+    let mut h = vec![0, 0, 0, 24];
+    h.extend(b"ftypheic");
+    h.extend([0; 8]);
+    assert!(is_heif(&h));
+    assert!(!is_heif(&png(1)));
+    assert!(!is_heif(b"short"));
+}
+
+#[test]
+fn sanitizes_zip_names() {
+    assert_eq!(safe_name("a/b\\c:d.jpg"), "a_b_c_d.jpg");
+    assert_eq!(safe_name("..hidden"), "hidden");
+    assert_eq!(safe_name("   "), "photo");
+}
+
+#[test]
+fn hashes_and_verifies_passwords() {
+    let h = hash_pw("pass").unwrap();
+    assert!(verify_pw("pass", &h));
+    assert!(!verify_pw("nope", &h));
+    assert!(!verify_pw("pass", "garbage"));
+}
+
+#[test]
+fn exif_of_plain_png_is_empty() {
+    assert_eq!(exif_to_json(&png(3)), json!({}));
+}
+
+// ---------------- auth & users ----------------
+#[sqlx::test(migrations = "./migrations")]
+async fn requires_login(pool: PgPool) {
+    let t = setup(pool).await;
+    assert_eq!(t.call(Method::GET, "/api/me", None, None).await.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(t.call(Method::GET, "/api/photos", None, None).await.status, StatusCode::UNAUTHORIZED);
+    let bad = t.call(Method::POST, "/api/login", None, Some(json!({"username": "admin", "password": "x"}))).await;
+    assert_eq!(bad.status, StatusCode::UNAUTHORIZED);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn default_admin_and_logout(pool: PgPool) {
+    let t = setup(pool).await;
+    let c = t.admin().await;
+    let me = t.get("/api/me", &c).await.json();
+    assert_eq!(me["username"], "admin");
+    assert_eq!(me["is_admin"], true);
+    assert_eq!(me["settings"]["sort"], "added");
+    t.call(Method::POST, "/api/logout", Some(&c), None).await;
+    assert_eq!(t.get("/api/me", &c).await.status, StatusCode::UNAUTHORIZED);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn admin_manages_users(pool: PgPool) {
+    let t = setup(pool).await;
+    let a = t.admin().await;
+    let u = t.user("bob").await;
+    // duplicates and non-admins are rejected
+    assert_eq!(t.post("/api/users", &a, json!({"username": "bob", "password": "xxxx"})).await.status, StatusCode::CONFLICT);
+    assert_eq!(t.get("/api/users", &u).await.status, StatusCode::FORBIDDEN);
+    assert_eq!(t.post("/api/users", &u, json!({"username": "eve", "password": "xxxx"})).await.status, StatusCode::FORBIDDEN);
+    let users = t.get("/api/users", &a).await.json();
+    let bob_id = users.as_array().unwrap().iter().find(|x| x["username"] == "bob").unwrap()["id"].as_i64().unwrap();
+    // admin resets password -> old sessions invalidated, new password works
+    assert_eq!(t.post(&format!("/api/users/{bob_id}/password"), &a, json!({"new": "newpw1"})).await.status, StatusCode::OK);
+    assert_eq!(t.get("/api/me", &u).await.status, StatusCode::UNAUTHORIZED);
+    t.login("bob", "newpw1").await;
+    // admin can't delete himself, can delete bob
+    let me_id = t.get("/api/me", &a).await.json()["id"].as_i64().unwrap();
+    assert_eq!(t.call(Method::DELETE, &format!("/api/users/{me_id}"), Some(&a), None).await.status, StatusCode::BAD_REQUEST);
+    assert_eq!(t.call(Method::DELETE, &format!("/api/users/{bob_id}"), Some(&a), None).await.status, StatusCode::OK);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn user_changes_own_password(pool: PgPool) {
+    let t = setup(pool).await;
+    let u = t.user("ann").await;
+    let wrong = t.post("/api/me/password", &u, json!({"current": "bad", "new": "abcd"})).await;
+    assert_eq!(wrong.status, StatusCode::BAD_REQUEST);
+    let short = t.post("/api/me/password", &u, json!({"current": "secret1", "new": "ab"})).await;
+    assert_eq!(short.status, StatusCode::BAD_REQUEST);
+    assert_eq!(t.post("/api/me/password", &u, json!({"current": "secret1", "new": "abcd"})).await.status, StatusCode::OK);
+    t.login("ann", "abcd").await;
+}
+
+// ---------------- settings ----------------
+#[sqlx::test(migrations = "./migrations")]
+async fn settings_roundtrip_and_validation(pool: PgPool) {
+    let t = setup(pool).await;
+    let u = t.user("sam").await;
+    let ok = json!({"sort": "random", "page_size": 24, "paging": "pages", "accent": "teal"});
+    assert_eq!(t.call(Method::PUT, "/api/me/settings", Some(&u), Some(ok.clone())).await.status, StatusCode::OK);
+    assert_eq!(t.get("/api/me/settings", &u).await.json(), ok);
+    for bad in [
+        json!({"sort": "nope", "page_size": 24, "paging": "pages", "accent": "teal"}),
+        json!({"sort": "added", "page_size": 0, "paging": "pages", "accent": "teal"}),
+        json!({"sort": "added", "page_size": 24, "paging": "x", "accent": "teal"}),
+        json!({"sort": "added", "page_size": 24, "paging": "pages", "accent": "#ff0000"}),
+    ] {
+        assert_eq!(t.call(Method::PUT, "/api/me/settings", Some(&u), Some(bad)).await.status, StatusCode::BAD_REQUEST);
+    }
+}
+
+// ---------------- photos ----------------
+#[sqlx::test(migrations = "./migrations")]
+async fn upload_dedup_and_files(pool: PgPool) {
+    let t = setup(pool).await;
+    let c = t.admin().await;
+    let r = t.upload(&c, &[("a.png", png(1)), ("a-copy.png", png(1)), ("notes.txt", b"hello".to_vec())], None).await;
+    assert_eq!(r["uploaded"].as_array().unwrap().len(), 1);
+    assert_eq!(r["duplicates"][0]["file"], "a-copy.png");
+    assert_eq!(r["errors"][0]["file"], "notes.txt");
+    let id = r["uploaded"][0].as_i64().unwrap();
+
+    let p = t.get(&format!("/api/photos/{id}"), &c).await.json();
+    assert_eq!(p["title"], "a");
+    assert_eq!(p["width"], 16);
+    assert_eq!(p["mime"], "image/png");
+    let hash = p["sha256"].as_str().unwrap().to_string();
+    assert!(t.dir.join(&hash[..2]).join(&hash).exists());
+    assert!(thumb_path(&t.dir, &hash).exists());
+
+    let f = t.get(&format!("/api/photos/{id}/file?download=1"), &c).await;
+    assert_eq!(f.body, png(1));
+    assert!(f.headers[header::CONTENT_DISPOSITION].to_str().unwrap().contains("a.png"));
+    assert_eq!(t.get(&format!("/api/photos/{id}/thumb"), &c).await.headers[header::CONTENT_TYPE], "image/jpeg");
+
+    // a second user also cannot upload the same picture
+    let u = t.user("bob").await;
+    assert_eq!(t.upload(&u, &[("same.png", png(1))], None).await["duplicates"][0]["owner"], "admin");
+
+    // delete removes db row and files
+    assert_eq!(t.call(Method::DELETE, &format!("/api/photos/{id}"), Some(&c), None).await.status, StatusCode::OK);
+    assert!(!thumb_path(&t.dir, &hash).exists());
+    assert_eq!(t.get(&format!("/api/photos/{id}"), &c).await.status, StatusCode::NOT_FOUND);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn users_see_only_own_photos_admin_sees_all(pool: PgPool) {
+    let t = setup(pool).await;
+    let (a, b, admin) = (t.user("alice").await, t.user("bob").await, t.admin().await);
+    let pa = t.upload_one(&a, "alice.png", 10).await;
+    t.upload_one(&b, "bob.png", 20).await;
+
+    assert_eq!(t.get("/api/photos", &a).await.json()["total"], 1);
+    assert_eq!(t.get("/api/photos", &admin).await.json()["total"], 2);
+    for path in ["", "/file", "/thumb", "/exif"] {
+        assert_eq!(t.get(&format!("/api/photos/{pa}{path}"), &b).await.status, StatusCode::NOT_FOUND, "{path}");
+    }
+    let patch = t.call(Method::PATCH, &format!("/api/photos/{pa}"), Some(&b), Some(json!({"title": "x"}))).await;
+    assert_eq!(patch.status, StatusCode::NOT_FOUND);
+    assert_eq!(t.call(Method::DELETE, &format!("/api/photos/{pa}"), Some(&b), None).await.status, StatusCode::NOT_FOUND);
+    assert_eq!(t.get(&format!("/api/photos/{pa}"), &admin).await.status, StatusCode::OK);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn edit_and_search_metadata(pool: PgPool) {
+    let t = setup(pool).await;
+    let c = t.admin().await;
+    let id = t.upload_one(&c, "IMG_0001.png", 1).await;
+    t.upload_one(&c, "other.png", 2).await;
+    let r = t
+        .call(Method::PATCH, &format!("/api/photos/{id}"), Some(&c),
+              Some(json!({"title": "Sunset at the lake", "description": "Golden hour", "tags": [" Beach ", "beach", "Summer"], "favorite": true})))
+        .await
+        .json();
+    assert_eq!(r["tags"], json!(["beach", "summer"]));
+    assert_eq!(r["favorite"], true);
+
+    for (q, n) in [("sunset", 1), ("golden hour", 1), ("summer", 1), ("IMG_0001", 1), ("png", 2), ("zzz", 0), ("100%", 0)] {
+        assert_eq!(t.get(&format!("/api/photos?q={}", q.replace(' ', "+").replace('%', "%25")), &c).await.json()["total"], n, "{q}");
+    }
+    assert_eq!(t.get("/api/photos?favorite=true", &c).await.json()["total"], 1);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn exif_is_stored_and_searchable(pool: PgPool) {
+    let t = setup(pool.clone()).await;
+    let c = t.admin().await;
+    let id = t.upload_one(&c, "e.png", 5).await;
+    // simulate EXIF that came from a camera
+    sqlx::query("UPDATE photos SET exif = '{\"LensModel\": \"Super Zoom 70-200\"}' WHERE id = $1").bind(id as i32).execute(&pool).await.unwrap();
+    assert_eq!(t.get(&format!("/api/photos/{id}/exif"), &c).await.json()["LensModel"], "Super Zoom 70-200");
+    assert_eq!(t.get("/api/photos?q=70-200", &c).await.json()["total"], 1);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn pagination_and_sorting(pool: PgPool) {
+    let t = setup(pool).await;
+    let c = t.admin().await;
+    for i in 0..5u8 {
+        t.upload_one(&c, &format!("p{i}.png"), 100 + i).await;
+    }
+    let p0 = t.get("/api/photos?page_size=2&page=0", &c).await.json();
+    assert_eq!((p0["total"].as_i64(), p0["pages"].as_i64(), p0["has_more"].as_bool()), (Some(5), Some(3), Some(true)));
+    let p2 = t.get("/api/photos?page_size=2&page=2", &c).await.json();
+    assert_eq!(p2["photos"].as_array().unwrap().len(), 1);
+    assert_eq!(p2["has_more"], false);
+
+    let titles = |v: &Value| v["photos"].as_array().unwrap().iter().map(|p| p["title"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    assert_eq!(titles(&t.get("/api/photos?sort=name", &c).await.json()), ["p0", "p1", "p2", "p3", "p4"]);
+
+    // random order is stable for one seed and pages don't overlap
+    let r1 = titles(&t.get("/api/photos?sort=random&seed=abc", &c).await.json());
+    assert_eq!(r1, titles(&t.get("/api/photos?sort=random&seed=abc", &c).await.json()));
+    let mut all: Vec<String> = Vec::new();
+    for page in 0..3 {
+        all.extend(titles(&t.get(&format!("/api/photos?sort=random&seed=abc&page_size=2&page={page}"), &c).await.json()));
+    }
+    assert_eq!(all, r1);
+
+    // the user's default page size is used when none is given
+    t.call(Method::PUT, "/api/me/settings", Some(&c), Some(json!({"sort": "added", "page_size": 3, "paging": "pages", "accent": "violet"}))).await;
+    assert_eq!(t.get("/api/photos", &c).await.json()["photos"].as_array().unwrap().len(), 3);
+}
+
+// ---------------- albums & export ----------------
+#[sqlx::test(migrations = "./migrations")]
+async fn albums_and_zip_export(pool: PgPool) {
+    let t = setup(pool).await;
+    let u = t.user("kate").await;
+    let other = t.user("mike").await;
+    let album = t.post("/api/albums", &u, json!({"name": "Trip"})).await.json()["id"].as_i64().unwrap() as i32;
+    let r = t.upload(&u, &[("one.png", png(31)), ("two.png", png(32))], Some(album)).await;
+    assert_eq!(r["uploaded"].as_array().unwrap().len(), 2);
+    t.upload_one(&u, "loose.png", 33).await;
+
+    // another user can't upload into kate's album or see it
+    assert_eq!(t.upload_raw(&other, &[("x.png", png(40))], Some(album)).await.status, StatusCode::BAD_REQUEST);
+    assert_eq!(t.get("/api/photos", &other).await.json()["total"], 0);
+    assert!(t.get("/api/albums", &other).await.json().as_array().unwrap().is_empty());
+
+    let albums = t.get("/api/albums", &u).await.json();
+    assert_eq!(albums[0]["count"], 2);
+    assert_eq!(t.get(&format!("/api/photos?album={album}"), &u).await.json()["total"], 2);
+
+    let zip = t.get(&format!("/api/export?album={album}"), &u).await;
+    assert_eq!(zip.status, StatusCode::OK);
+    assert_eq!(zip.headers[header::CONTENT_TYPE], "application/zip");
+    assert!(zip.headers[header::CONTENT_DISPOSITION].to_str().unwrap().contains("Trip.zip"));
+    let mut arch = zip::ZipArchive::new(Cursor::new(zip.body)).unwrap();
+    let mut names: Vec<String> = arch.file_names().map(String::from).collect();
+    names.sort();
+    assert_eq!(names, ["one.png", "two.png"]);
+    let mut buf = Vec::new();
+    std::io::Read::read_to_end(&mut arch.by_name("one.png").unwrap(), &mut buf).unwrap();
+    assert_eq!(buf, png(31));
+
+    // export of selected ids / everything
+    let all = t.get("/api/export", &u).await;
+    assert_eq!(zip::ZipArchive::new(Cursor::new(all.body)).unwrap().len(), 3);
+    assert_eq!(t.get("/api/export", &other).await.status, StatusCode::BAD_REQUEST); // nothing to export
+
+    // deleting the album keeps the photos
+    assert_eq!(t.call(Method::DELETE, &format!("/api/albums/{album}"), Some(&u), None).await.status, StatusCode::OK);
+    assert_eq!(t.get("/api/photos", &u).await.json()["total"], 3);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn admin_statistics_are_admin_only(pool: PgPool) {
+    let t = setup(pool).await;
+    let u = t.user("joe").await;
+    t.upload_one(&u, "s.png", 77).await;
+    assert_eq!(t.get("/api/admin/stats", &u).await.status, StatusCode::FORBIDDEN);
+    let s = t.get("/api/admin/stats", &t.admin().await).await.json();
+    assert_eq!(s["totals"]["photos"], 1);
+    assert_eq!(s["totals"]["users"], 2);
+    assert_eq!(s["formats"][0]["mime"], "image/png");
+    assert_eq!(s["monthly"].as_array().unwrap().len(), 12);
+}
+
+// ---------------- EXIF / HEIC ----------------
+/// JPEG (16x12) with a real EXIF block: Make, Model, DateTimeOriginal, Orientation.
+fn jpeg_with_exif(seed: u8, orientation: u16) -> Vec<u8> {
+    use exif::{experimental::Writer, Field, In, Tag, Value as EV};
+    let img = image::RgbImage::from_fn(16, 12, |x, y| image::Rgb([seed, (x * 15) as u8, (y * 20) as u8]));
+    let mut jpg = Cursor::new(Vec::new());
+    img.write_to(&mut jpg, image::ImageFormat::Jpeg).unwrap();
+    let jpg = jpg.into_inner();
+
+    let ascii = |t, s: &str| Field { tag: t, ifd_num: In::PRIMARY, value: EV::Ascii(vec![s.as_bytes().to_vec()]) };
+    let fields = [
+        ascii(Tag::Make, "TestCam"),
+        ascii(Tag::Model, "X100"),
+        ascii(Tag::DateTimeOriginal, "2024:07:15 10:20:30"),
+        ascii(Tag::LensModel, "Lens 35mm f/1.4"),
+        Field { tag: Tag::Orientation, ifd_num: In::PRIMARY, value: EV::Short(vec![orientation]) },
+    ];
+    let mut w = Writer::new();
+    for f in &fields {
+        w.push_field(f);
+    }
+    let mut tiff = Cursor::new(Vec::new());
+    w.write(&mut tiff, false).unwrap();
+    let tiff = tiff.into_inner();
+
+    let len = (2 + 6 + tiff.len()) as u16;
+    let mut out = vec![0xFF, 0xD8, 0xFF, 0xE1];
+    out.extend(len.to_be_bytes());
+    out.extend(b"Exif\0\0");
+    out.extend(tiff);
+    out.extend(&jpg[2..]);
+    out
+}
+
+#[test]
+fn exif_to_json_reads_camera_fields() {
+    let e = exif_to_json(&jpeg_with_exif(1, 1));
+    assert_eq!(e["Make"], "TestCam");
+    assert_eq!(e["Model"], "X100");
+    assert_eq!(e["LensModel"], "Lens 35mm f/1.4");
+    assert!(e["DateTimeOriginal"].as_str().unwrap().starts_with("2024-07-15"));
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn jpeg_exif_is_extracted_and_orientation_applied(pool: PgPool) {
+    let t = setup(pool).await;
+    let c = t.admin().await;
+    let id = t.upload(&c, &[("cam.jpg", jpeg_with_exif(9, 6))], None).await["uploaded"][0].as_i64().unwrap();
+    let p = t.get(&format!("/api/photos/{id}"), &c).await.json();
+    assert_eq!(p["mime"], "image/jpeg");
+    assert_eq!(p["camera_make"], "TestCam");
+    assert_eq!(p["camera_model"], "X100");
+    assert_eq!(p["taken_at"], "2024-07-15T10:20:30Z");
+    // orientation 6 = rotated 90°, so 16x12 becomes 12x16
+    assert_eq!((p["width"].as_i64(), p["height"].as_i64()), (Some(12), Some(16)));
+    let thumb = t.get(&format!("/api/photos/{id}/thumb"), &c).await.body;
+    let th = image::load_from_memory(&thumb).unwrap();
+    assert!(th.height() > th.width());
+
+    assert_eq!(t.get(&format!("/api/photos/{id}/exif"), &c).await.json()["LensModel"], "Lens 35mm f/1.4");
+    for q in ["TestCam", "35mm", "2024-07-15"] {
+        assert_eq!(t.get(&format!("/api/photos?q={q}"), &c).await.json()["total"], 1, "{q}");
+    }
+    let taken = t.get("/api/photos?sort=taken", &c).await;
+    assert_eq!(taken.status, StatusCode::OK);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn backfill_restores_missing_exif_and_date(pool: PgPool) {
+    let t = setup(pool.clone()).await;
+    let c = t.admin().await;
+    let id = t.upload(&c, &[("old.jpg", jpeg_with_exif(3, 1))], None).await["uploaded"][0].as_i64().unwrap() as i32;
+    // simulate a photo imported by an older version
+    sqlx::query("UPDATE photos SET exif = NULL, taken_at = NULL WHERE id = $1").bind(id).execute(&pool).await.unwrap();
+    backfill_exif(AppState { db: pool.clone(), dir: t.dir.clone() }).await;
+    let (exif, taken): (Option<Value>, Option<DateTime<Utc>>) =
+        sqlx::query_as("SELECT exif, taken_at FROM photos WHERE id = $1").bind(id).fetch_one(&pool).await.unwrap();
+    assert_eq!(exif.unwrap()["Make"], "TestCam");
+    assert_eq!(taken.unwrap().to_rfc3339(), "2024-07-15T10:20:30+00:00");
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn heic_upload_preview_and_original(pool: PgPool) {
+    // needs libheif's heif-enc/heif-convert (installed in the test container)
+    if std::process::Command::new("heif-enc").arg("--version").output().is_err() {
+        eprintln!("skipping: heif-enc not installed");
+        return;
+    }
+    let t = setup(pool).await;
+    let src = t.dir.join("src.png");
+    let dst = t.dir.join("src.heic");
+    image::RgbImage::from_fn(64, 48, |x, y| image::Rgb([200, (x * 3) as u8, (y * 5) as u8])).save(&src).unwrap();
+    let o = std::process::Command::new("heif-enc").arg("-o").arg(&dst).arg(&src).output().unwrap();
+    assert!(dst.exists(), "heif-enc failed: {}", String::from_utf8_lossy(&o.stderr));
+    let heic = std::fs::read(&dst).unwrap();
+    assert!(is_heif(&heic));
+
+    let c = t.admin().await;
+    let id = t.upload(&c, &[("IMG_0042.HEIC", heic.clone())], None).await["uploaded"][0].as_i64().unwrap();
+    let p = t.get(&format!("/api/photos/{id}"), &c).await.json();
+    assert_eq!(p["mime"], "image/heic");
+    assert_eq!((p["width"].as_i64(), p["height"].as_i64()), (Some(64), Some(48)));
+    let hash = p["sha256"].as_str().unwrap().to_string();
+    assert!(preview_path(&t.dir, &hash).exists());
+    assert_eq!(p["ext"], "heic");
+    for f in stored_files(&t.dir) {
+        assert!(!f.file_name().unwrap().to_string_lossy().contains('.'), "{f:?}");
+    }
+    let dl_name = t.get(&format!("/api/photos/{id}/file?download=1"), &c).await;
+    assert_eq!(dl_name.headers[header::CONTENT_DISPOSITION], "attachment; filename=\"IMG_0042.HEIC\"");
+
+    let view = t.get(&format!("/api/photos/{id}/file"), &c).await;
+    assert_eq!(view.headers[header::CONTENT_TYPE], "image/jpeg");
+    assert!(image::load_from_memory(&view.body).is_ok());
+    let dl = t.get(&format!("/api/photos/{id}/file?download=1"), &c).await;
+    assert_eq!(dl.headers[header::CONTENT_TYPE], "image/heic");
+    assert_eq!(dl.body, heic);
+
+    t.call(Method::DELETE, &format!("/api/photos/{id}"), Some(&c), None).await;
+    assert!(!preview_path(&t.dir, &hash).exists());
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn broken_heic_is_rejected_and_cleaned_up(pool: PgPool) {
+    let t = setup(pool).await;
+    let c = t.admin().await;
+    let mut fake = vec![0, 0, 0, 24];
+    fake.extend(b"ftypheic");
+    fake.extend([0u8; 64]);
+    let r = t.upload(&c, &[("broken.heic", fake)], None).await;
+    assert_eq!(r["errors"][0]["file"], "broken.heic");
+    assert_eq!(t.get("/api/photos", &c).await.json()["total"], 0);
+    // no orphaned originals left behind
+    let leftovers = std::fs::read_dir(&t.dir).unwrap().flatten()
+        .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
+        .flat_map(|e| std::fs::read_dir(e.path()).into_iter().flatten().flatten())
+        .count();
+    assert_eq!(leftovers, 0);
+}
+
+// ---------------- sessions, misc ----------------
+#[sqlx::test(migrations = "./migrations")]
+async fn expired_session_is_rejected(pool: PgPool) {
+    let t = setup(pool.clone()).await;
+    let c = t.admin().await;
+    sqlx::query("UPDATE sessions SET expires_at = now() - interval '1 minute'").execute(&pool).await.unwrap();
+    assert_eq!(t.get("/api/me", &c).await.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(t.get("/api/me", "session=forged").await.status, StatusCode::UNAUTHORIZED);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn ensure_admin_is_idempotent(pool: PgPool) {
+    ensure_admin(&pool, "admin").await.unwrap();
+    ensure_admin(&pool, "other").await.unwrap(); // must not reset the password
+    let t = setup(pool.clone()).await;
+    t.login("admin", "admin").await;
+    let (n,): (i64,) = sqlx::query_as("SELECT count(*) FROM users").fetch_one(&pool).await.unwrap();
+    assert_eq!(n, 1);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn serves_frontend(pool: PgPool) {
+    let t = setup(pool).await;
+    for uri in ["/", "/some/client/route"] {
+        let r = t.call(Method::GET, uri, None, None).await;
+        assert_eq!(r.status, StatusCode::OK, "{uri}");
+        assert!(String::from_utf8_lossy(&r.body).contains("Photoalbum"));
+    }
+    assert_eq!(t.call(Method::GET, "/app.js", None, None).await.status, StatusCode::OK);
+}
+
+#[test]
+fn disk_usage_reports_sizes() {
+    let (total, free) = disk_usage(&std::env::temp_dir()).expect("df works");
+    assert!(total > 0 && free <= total);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn user_stats_are_scoped(pool: PgPool) {
+    let t = setup(pool).await;
+    let (a, admin) = (t.user("amy").await, t.admin().await);
+    let id = t.upload_one(&a, "x.png", 1).await;
+    t.upload_one(&admin, "y.png", 2).await;
+    t.call(Method::PATCH, &format!("/api/photos/{id}"), Some(&a), Some(json!({"favorite": true}))).await;
+    let s = t.get("/api/stats", &a).await.json();
+    assert_eq!((s["photos"].as_i64(), s["favorites"].as_i64()), (Some(1), Some(1)));
+    assert_eq!(s["bytes"].as_i64(), Some(png(1).len() as i64));
+    assert_eq!(t.get("/api/stats", &admin).await.json()["photos"], 2);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn deleting_user_removes_their_files(pool: PgPool) {
+    let t = setup(pool).await;
+    let (u, admin) = (t.user("gone").await, t.admin().await);
+    let id = t.upload_one(&u, "bye.png", 66).await;
+    let hash = t.get(&format!("/api/photos/{id}"), &admin).await.json()["sha256"].as_str().unwrap().to_string();
+    assert!(thumb_path(&t.dir, &hash).exists());
+    let uid = t.get("/api/users", &admin).await.json().as_array().unwrap().iter()
+        .find(|x| x["username"] == "gone").unwrap()["id"].as_i64().unwrap();
+    t.call(Method::DELETE, &format!("/api/users/{uid}"), Some(&admin), None).await;
+    assert!(!thumb_path(&t.dir, &hash).exists());
+    assert!(!t.dir.join(&hash[..2]).join(&hash).exists());
+    assert_eq!(t.get("/api/photos", &admin).await.json()["total"], 0);
+    assert_eq!(t.get("/api/me", &u).await.status, StatusCode::UNAUTHORIZED);
+}
+
+// ---------------- albums: edit, permissions, assignment ----------------
+#[sqlx::test(migrations = "./migrations")]
+async fn album_edit_permissions_and_assignment(pool: PgPool) {
+    let t = setup(pool).await;
+    let (u, other, admin) = (t.user("owner").await, t.user("intruder").await, t.admin().await);
+    let album = t.post("/api/albums", &u, json!({"name": "Old", "description": "d"})).await.json()["id"].as_i64().unwrap();
+    let other_album = t.post("/api/albums", &other, json!({"name": "Theirs"})).await.json()["id"].as_i64().unwrap();
+    assert_eq!(t.post("/api/albums", &u, json!({"name": "  "})).await.status, StatusCode::BAD_REQUEST);
+
+    // rename: owner and admin can, others can't
+    let tr = &t;
+    let patch = |c: &str, name: &str| {
+        let (c, uri, body) = (c.to_string(), format!("/api/albums/{album}"), json!({"name": name}));
+        async move { tr.call(Method::PATCH, &uri, Some(&c), Some(body)).await }
+    };
+    assert_eq!(patch(&other, "Hacked").await.status, StatusCode::NOT_FOUND);
+    assert_eq!(patch(&u, "New name").await.status, StatusCode::OK);
+    assert_eq!(patch(&admin, "By admin").await.status, StatusCode::OK);
+    assert_eq!(t.get("/api/albums", &u).await.json()[0]["name"], "By admin");
+    assert_eq!(t.call(Method::DELETE, &format!("/api/albums/{album}"), Some(&other), None).await.status, StatusCode::NOT_FOUND);
+    // admin sees all albums
+    assert_eq!(t.get("/api/albums", &admin).await.json().as_array().unwrap().len(), 2);
+
+    // assign photo to album, cannot use someone else's album, 0 removes it
+    let id = t.upload_one(&u, "a.png", 5).await;
+    let ur = &u;
+    let set = |a: i64| {
+        let uri = format!("/api/photos/{id}");
+        async move { tr.call(Method::PATCH, &uri, Some(ur), Some(json!({"album_id": a}))).await }
+    };
+    let r = set(album).await.json();
+    assert_eq!((r["album_id"].as_i64(), r["album_name"].as_str()), (Some(album), Some("By admin")));
+    assert_eq!(set(other_album).await.status, StatusCode::BAD_REQUEST);
+    assert_eq!(set(0).await.json()["album_id"], Value::Null);
+    // a title-only patch keeps the album
+    set(album).await;
+    let r = t.call(Method::PATCH, &format!("/api/photos/{id}"), Some(&u), Some(json!({"title": "T"}))).await.json();
+    assert_eq!(r["album_id"].as_i64(), Some(album));
+    assert_eq!(t.get("/api/albums", &u).await.json()[0]["cover"].as_i64(), Some(id));
+}
+
+// ---------------- export variants ----------------
+fn zip_names(body: Vec<u8>) -> Vec<String> {
+    let arch = zip::ZipArchive::new(Cursor::new(body)).unwrap();
+    let mut v: Vec<String> = arch.file_names().map(String::from).collect();
+    v.sort();
+    v
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn export_selection_names_and_owner_folders(pool: PgPool) {
+    let t = setup(pool).await;
+    let (a, b, admin) = (t.user("alice").await, t.user("bob").await, t.admin().await);
+    let a1 = t.upload_one(&a, "pic.png", 1).await;
+    let a2 = t.upload_one(&a, "pic.png", 2).await; // same name, different content
+    let a3 = t.upload_one(&a, "other.png", 3).await;
+    let b1 = t.upload_one(&b, "pic.png", 4).await;
+
+    // selection + name collisions
+    let r = t.get(&format!("/api/export?ids={a1},{a2}"), &a).await;
+    assert!(r.headers[header::CONTENT_DISPOSITION].to_str().unwrap().contains("photos-"));
+    let names = zip_names(r.body);
+    assert_eq!(names.len(), 2);
+    assert!(names.contains(&"pic.png".to_string()));
+    assert!(names.iter().any(|n| n.starts_with("pic (") && n.ends_with(").png")));
+
+    // users can't export others' photos by id
+    assert_eq!(t.get(&format!("/api/export?ids={b1}"), &a).await.status, StatusCode::BAD_REQUEST);
+    assert_eq!(zip_names(t.get(&format!("/api/export?ids={a3},{b1}"), &a).await.body), ["other.png"]);
+
+    // search filter is respected
+    assert_eq!(zip_names(t.get("/api/export?q=other", &a).await.body), ["other.png"]);
+
+    // admin export puts photos in per-owner folders
+    let names = zip_names(t.get("/api/export", &admin).await.body);
+    assert_eq!(names.len(), 4);
+    assert!(names.contains(&"bob/pic.png".to_string()));
+    assert!(names.iter().filter(|n| n.starts_with("alice/")).count() == 3);
+    // temporary zip files are cleaned up
+    assert_eq!(std::fs::read_dir(t.dir.join(".tmp")).unwrap().count(), 0);
+}
+
+// ---------------- extension-less storage ----------------
+/// every file under the photo dir (except temp files), recursively
+fn stored_files(dir: &std::path::Path) -> Vec<PathBuf> {
+    let mut out = vec![];
+    for e in std::fs::read_dir(dir).unwrap().flatten() {
+        let p = e.path();
+        if e.file_name() == ".tmp" || e.file_name() == "src.png" || e.file_name() == "src.heic" {
+            continue;
+        }
+        if p.is_dir() { out.extend(stored_files(&p)) } else { out.push(p) }
+    }
+    out
+}
+
+#[test]
+fn download_name_adds_missing_extension() {
+    assert_eq!(download_name("IMG_1.JPG", "jpg"), "IMG_1.JPG");
+    assert_eq!(download_name("holiday.png", "png"), "holiday.png");
+    assert_eq!(download_name("photo", "heic"), "photo.heic");
+    assert_eq!(download_name("v1.2 final", "jpg"), "v1.2 final.jpg"); // " final" is not an extension
+    assert_eq!(download_name("noext", ""), "noext");
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn files_are_stored_by_hash_without_extension(pool: PgPool) {
+    let t = setup(pool.clone()).await;
+    let c = t.admin().await;
+    let r = t.upload(&c, &[("a.png", png(1)), ("b.jpg", jpeg_with_exif(2, 1))], None).await;
+    assert_eq!(r["uploaded"].as_array().unwrap().len(), 2);
+
+    let files = stored_files(&t.dir);
+    assert_eq!(files.len(), 4, "2 originals + 2 thumbnails: {files:?}");
+    for f in &files {
+        let name = f.file_name().unwrap().to_string_lossy();
+        assert!(!name.contains('.'), "file has an extension: {f:?}");
+        assert_eq!(name.len(), 64, "file is not named by its sha256: {f:?}");
+    }
+    // the name on disk is the content hash
+    for f in files.iter().filter(|f| !f.starts_with(t.dir.join(".thumbs"))) {
+        let data = std::fs::read(f).unwrap();
+        assert_eq!(hex::encode(Sha256::digest(&data)), f.file_name().unwrap().to_string_lossy());
+    }
+    // the name and extension live in the database
+    let rows: Vec<(String, String, String, String)> =
+        sqlx::query_as("SELECT original_name, ext, mime, stored_name FROM photos ORDER BY original_name").fetch_all(&pool).await.unwrap();
+    assert_eq!((rows[0].0.as_str(), rows[0].1.as_str(), rows[0].2.as_str()), ("a.png", "png", "image/png"));
+    assert_eq!((rows[1].0.as_str(), rows[1].1.as_str(), rows[1].2.as_str()), ("b.jpg", "jpg", "image/jpeg"));
+    assert!(rows.iter().all(|r| !r.3.contains('.')));
+    let list = t.get("/api/photos?sort=name", &c).await.json();
+    assert_eq!(list["photos"][0]["ext"], "png");
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn extension_comes_from_content_not_file_name(pool: PgPool) {
+    let t = setup(pool).await;
+    let c = t.admin().await;
+    // a PNG uploaded with a wrong name and with no extension at all
+    let id1 = t.upload(&c, &[("really-a-png.jpg", png(7))], None).await["uploaded"][0].as_i64().unwrap();
+    let id2 = t.upload(&c, &[("scan", png(8))], None).await["uploaded"][0].as_i64().unwrap();
+    for id in [id1, id2] {
+        let p = t.get(&format!("/api/photos/{id}"), &c).await.json();
+        assert_eq!((p["ext"].as_str(), p["mime"].as_str()), (Some("png"), Some("image/png")));
+    }
+    let f = t.get(&format!("/api/photos/{id1}/file"), &c).await;
+    assert_eq!(f.headers[header::CONTENT_TYPE], "image/png");
+    // download / export keep the original name, adding the extension only when missing
+    let d = t.get(&format!("/api/photos/{id2}/file?download=1"), &c).await;
+    assert_eq!(d.headers[header::CONTENT_DISPOSITION], "attachment; filename=\"scan.png\"");
+    let d = t.get(&format!("/api/photos/{id1}/file?download=1"), &c).await;
+    assert_eq!(d.headers[header::CONTENT_DISPOSITION], "attachment; filename=\"really-a-png.jpg\"");
+    assert_eq!(zip_names(t.get("/api/export", &c).await.body), ["admin/really-a-png.jpg", "admin/scan.png"]); // admin export: per-owner folders
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn legacy_files_with_extension_are_migrated(pool: PgPool) {
+    let t = setup(pool.clone()).await;
+    let c = t.admin().await;
+    let id = t.upload_one(&c, "old.png", 42).await;
+    let hash = t.get(&format!("/api/photos/{id}"), &c).await.json()["sha256"].as_str().unwrap().to_string();
+    // recreate the layout of older versions: <hash>.png and .thumbs/<hash>.jpg
+    let (orig, thumb) = (t.dir.join(&hash[..2]).join(&hash), thumb_path(&t.dir, &hash));
+    std::fs::rename(&orig, orig.with_extension("png")).unwrap();
+    std::fs::rename(&thumb, thumb.with_extension("jpg")).unwrap();
+    sqlx::query("UPDATE photos SET stored_name = $1 WHERE id = $2")
+        .bind(format!("{}/{hash}.png", &hash[..2])).bind(id as i32).execute(&pool).await.unwrap();
+
+    migrate_storage(&pool, &t.dir).await.unwrap();
+    assert!(orig.exists() && thumb.exists());
+    assert!(!orig.with_extension("png").exists() && !thumb.with_extension("jpg").exists());
+    let (stored,): (String,) = sqlx::query_as("SELECT stored_name FROM photos WHERE id = $1").bind(id as i32).fetch_one(&pool).await.unwrap();
+    assert_eq!(stored, format!("{}/{hash}", &hash[..2]));
+    assert_eq!(t.get(&format!("/api/photos/{id}/file"), &c).await.body, png(42));
+    assert_eq!(t.get(&format!("/api/photos/{id}/thumb"), &c).await.status, StatusCode::OK);
+    // running it again is a no-op
+    migrate_storage(&pool, &t.dir).await.unwrap();
+    assert_eq!(t.get(&format!("/api/photos/{id}/file"), &c).await.body, png(42));
+}

@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Photoalbum</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><rect width='100' height='100' rx='24' fill='%237c5cff'/><circle cx='50' cy='50' r='24' fill='none' stroke='white' stroke-width='10'/></svg>">
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+
+<!-- Login -->
+<section id="login" class="login hidden">
+  <form class="login-card" id="loginForm">
+    <div class="brand big"><span class="logo">◐</span> Photoalbum</div>
+    <p class="muted">Sign in to your library</p>
+    <label>Username<input name="username" autocomplete="username" required autofocus></label>
+    <label>Password<input name="password" type="password" autocomplete="current-password" required></label>
+    <button class="btn primary wide">Sign in</button>
+    <p class="error" id="loginErr"></p>
+  </form>
+</section>
+
+<!-- App -->
+<div id="app" class="app hidden">
+  <aside class="sidebar">
+    <div class="brand"><span class="logo">◐</span> Photoalbum</div>
+    <nav id="nav"></nav>
+    <div class="side-foot">
+      <div class="stats" id="stats"></div>
+      <div class="me"><div class="avatar" id="avatar"></div><div><b id="meName"></b><small id="meRole" class="muted"></small></div>
+        <button class="icon-btn" id="logoutBtn" title="Sign out">⎋</button></div>
+    </div>
+  </aside>
+  <main class="main">
+    <header class="topbar">
+      <button class="icon-btn mobile-only" id="menuBtn">☰</button>
+      <div class="search"><span>⌕</span><input id="search" placeholder="Search title, tags, camera, date, filename…"><kbd>/</kbd></div>
+      <select id="sort" class="select" title="Sort">
+        <option value="added">Newest added</option><option value="oldest">Oldest added</option>
+        <option value="taken">Date taken (newest)</option><option value="taken_asc">Date taken (oldest)</option>
+        <option value="name">Title</option><option value="size">Largest</option><option value="random">Random</option>
+      </select>
+      <button class="icon-btn" id="shuffleBtn" title="Shuffle again"></button>
+      <button class="icon-btn" id="themeBtn" title="Toggle theme">◑</button>
+      <button class="btn primary" id="uploadBtn">＋ Upload</button>
+    </header>
+    <div class="content" id="content"></div>
+  </main>
+</div>
+
+<!-- Lightbox -->
+<div id="lightbox" class="lightbox hidden">
+  <div class="lb-stage">
+    <button class="lb-nav prev" id="lbPrev">‹</button>
+    <img id="lbImg" alt="">
+    <button class="lb-nav next" id="lbNext">›</button>
+    <button class="icon-btn lb-close" id="lbClose" title="Close (Esc)">✕</button>
+    <button class="icon-btn lb-toggle" id="lbToggle" title="Show / hide details (i)">◨</button>
+  </div>
+  <aside class="lb-info" id="lbInfo"></aside>
+</div>
+
+<!-- Modal -->
+<div id="modal" class="modal hidden"><div class="modal-card" id="modalCard"></div></div>
+<div id="selbar" class="selbar hidden"><b id="selCount"></b><button class="btn sm" id="selAll">Select page</button><button class="btn sm primary" id="selExport">⤓ Export ZIP</button><button class="btn sm" id="selCancel">Cancel</button></div>
+<div id="toasts" class="toasts"></div>
+
+<script src="/app.js"></script>
+</body>
+</html>

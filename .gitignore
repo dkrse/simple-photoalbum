@@ -1,0 +1,24 @@
+# Rust build output
+/target/
+
+# Secrets / local environment (passwords for PostgreSQL and admin)
+.env
+.env.*
+!.env.example
+
+# Editors & OS
+.idea/
+.vscode/
+*.swp
+*~
+.DS_Store
+Thumbs.db
+
+# Logs & temporary files
+*.log
+*.tmp
+
+# Local photo data and database dumps (never commit user photos)
+/data/
+*.sql.gz
+photos-*.sql

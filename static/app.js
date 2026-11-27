@@ -1,0 +1,577 @@
+'use strict';
+const $ = s => document.querySelector(s);
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const fmtSize = b => { const u = ['B','KB','MB','GB','TB','PB']; let i = 0; while (b >= 1024 && i < u.length - 1) { b /= 1024; i++; } return (i ? b.toFixed(i > 2 ? 2 : 1) : b) + ' ' + u[i]; };
+const fmtDate = d => d ? new Date(d).toLocaleString(undefined, {dateStyle:'medium', timeStyle:'short'}) : '—';
+
+/* ---------- icons (inline SVG, no emoji fonts needed) ---------- */
+const ICONS = {
+  image:'<rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.1-3.1a2 2 0 0 0-2.8 0L6 21"/>',
+  heart:'<path d="M19 14c1.5-1.5 3-3.2 3-5.5A5.5 5.5 0 0 0 16.5 3c-1.8 0-3 .5-4.5 2-1.5-1.5-2.7-2-4.5-2A5.5 5.5 0 0 0 2 8.5c0 2.3 1.5 4 3 5.5l7 7Z"/>',
+  albums:'<rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/>',
+  users:'<path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75"/>',
+  stats:'<path d="M3 3v18h18"/><path d="M7 16v-4M12 16V8M17 16v-7"/>',
+  settings:'<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>',
+  shuffle:'<path d="M16 3h5v5M4 20 21 3M21 16v5h-5M15 15l6 6M4 4l5 5"/>',
+  lock:'<rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/>',
+  upload:'<path d="M4 14.9A7 7 0 1 1 15.7 8h1.8a4.5 4.5 0 0 1 2.5 8.2"/><path d="M12 12v9M8 16l4-4 4 4"/>',
+  folder:'<path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.7-.9l-.8-1.2A2 2 0 0 0 7.9 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/>',
+};
+const ico = (n, size = 18) => `<svg class="ico" width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${ICONS[n]}</svg>`;
+
+const S = { sel:new Set(), selecting:false, seed:'', settings:{sort:'added',page_size:60,paging:'infinite'}, me:null, view:'photos', album:null, q:'', sort:'', page:0, photos:[], hasMore:false, loading:false, albums:[], idx:-1 };
+
+async function api(path, opt = {}) {
+  const isForm = opt.body instanceof FormData;
+  const r = await fetch('/api' + path, {
+    method: opt.method || (opt.body ? 'POST' : 'GET'),
+    headers: opt.body && !isForm ? {'Content-Type':'application/json'} : {},
+    body: opt.body && !isForm ? JSON.stringify(opt.body) : opt.body,
+  });
+  if (r.status === 401 && path !== '/login') { showLogin(); throw new Error('Please sign in'); }
+  const d = (r.headers.get('content-type') || '').includes('json') ? await r.json() : null;
+  if (!r.ok) throw new Error(d?.error || r.statusText);
+  return d;
+}
+function toast(msg, err) {
+  const t = document.createElement('div'); t.className = 'toast' + (err ? ' err' : ''); t.textContent = msg;
+  $('#toasts').append(t); setTimeout(() => t.remove(), 4000);
+}
+const safe = fn => async (...a) => { try { await fn(...a); } catch (e) { toast(e.message, true); } };
+
+/* ---------- accent colors ---------- */
+const ACCENTS = {
+  violet:['#7c5cff','#c084fc','Violet'], blue:['#3b82f6','#06b6d4','Blue'], cyan:['#0891b2','#22d3ee','Cyan'],
+  teal:['#0d9488','#2dd4bf','Teal'], green:['#16a34a','#84cc16','Green'], amber:['#d97706','#facc15','Amber'],
+  orange:['#ea580c','#fb923c','Orange'], rose:['#e11d48','#ec4899','Rose'], red:['#dc2626','#f97316','Red'], slate:['#475569','#94a3b8','Slate'],
+};
+function applyAccent(name) {
+  const a = ACCENTS[name] || ACCENTS.violet, r = document.documentElement.style;
+  r.setProperty('--accent', a[0]); r.setProperty('--accent2', a[1]); localStorage.accent = name;
+}
+applyAccent(localStorage.accent || 'violet');
+
+/* ---------- auth ---------- */
+function showLogin() { $('#app').classList.add('hidden'); $('#lightbox').classList.add('hidden'); $('#login').classList.remove('hidden'); }
+$('#loginForm').onsubmit = async e => {
+  e.preventDefault(); $('#loginErr').textContent = '';
+  const f = new FormData(e.target);
+  try { await api('/login', {body:{username:f.get('username'), password:f.get('password')}}); S.me = await api('/me'); e.target.reset(); start(); }
+  catch (err) { $('#loginErr').textContent = err.message; }
+};
+$('#logoutBtn').onclick = safe(async () => { await api('/logout', {method:'POST'}); S.me = null; showLogin(); });
+
+async function boot() {
+  try { S.me = await api('/me'); start(); } catch { showLogin(); }
+}
+function start() {
+  $('#login').classList.add('hidden'); $('#app').classList.remove('hidden');
+  $('#meName').textContent = S.me.username; $('#meRole').textContent = S.me.is_admin ? 'Administrator' : 'Member';
+  $('#avatar').textContent = S.me.username[0].toUpperCase();
+  S.settings = S.me.settings; applyAccent(S.settings.accent); S.sort = S.settings.sort; $('#sort').value = S.sort; updateShuffle();
+  go('photos');
+}
+
+/* ---------- navigation ---------- */
+const NAV = () => [
+  ['photos','image','All photos'], ['favorites','heart','Favorites'], ['albums','albums','Albums'],
+  ['sec','Account'], ...(S.me.is_admin ? [['users','users','Users'], ['statistics','stats','Statistics']] : []), ['settings','settings','Settings'],
+];
+function renderNav() {
+  $('#nav').innerHTML = NAV().map(n => n[0] === 'sec' ? `<div class="sec">${n[1]}</div>` :
+    `<a data-v="${n[0]}" class="${S.view === n[0] || (n[0]==='albums' && S.view==='album') ? 'active' : ''}">${ico(n[1])}${n[2]}</a>`).join('');
+  $('#nav').querySelectorAll('a').forEach(a => a.onclick = () => { $('.sidebar').classList.remove('open'); go(a.dataset.v); });
+}
+async function refreshStats() {
+  try { const s = await api('/stats'); $('#stats').innerHTML = `${s.photos} photos · ${fmtSize(s.bytes)}${S.me.is_admin ? ' · all users' : ''}`; } catch {}
+}
+function go(view, album) {
+  exitSelect();
+  S.view = view; S.album = album ?? null; renderNav(); refreshStats();
+  if (['photos','favorites','album'].includes(view)) loadPhotos(true);
+  else if (view === 'albums') renderAlbums();
+  else if (view === 'users') renderUsers();
+  else if (view === 'statistics') safe(renderStatistics)();
+  else if (view === 'settings') renderSettings();
+}
+
+/* ---------- photos ---------- */
+let observer;
+const paged = () => S.settings.paging === 'pages';
+function listParams() {
+  const p = new URLSearchParams();
+  if (S.q) p.set('q', S.q);
+  p.set('sort', S.sort);
+  if (S.sort === 'random') p.set('seed', S.seed);
+  if (S.view === 'favorites') p.set('favorite', 'true');
+  if (S.view === 'album') p.set('album', S.album.id);
+  return p;
+}
+async function loadPhotos(reset, page) {
+  if (S.loading) return;
+  if (reset) { S.page = 0; S.photos = []; if (!S.seed) S.seed = Math.random().toString(36).slice(2); }
+  if (page !== undefined) { S.page = page; S.photos = []; }
+  S.loading = true;
+  try {
+    const p = listParams(); p.set('page', S.page); p.set('page_size', S.settings.page_size);
+    const d = await api('/photos?' + p);
+    S.photos.push(...d.photos); S.hasMore = d.has_more; S.total = d.total; S.pages = d.pages; S.curPage = d.page;
+    if (!paged()) S.page++;
+    renderPhotos(reset || page !== undefined);
+    if (page !== undefined) $('.main').scrollTo({top:0});
+  } catch (e) { toast(e.message, true); } finally { S.loading = false; }
+}
+function card(p, i) {
+  const ratio = p.width && p.height ? `width="${p.width}" height="${p.height}"` : '';
+  return `<div class="card" data-i="${i}" style="animation-delay:${(i%20)*20}ms">
+    <img loading="lazy" src="/api/photos/${p.id}/thumb" ${ratio} alt="${esc(p.title)}">
+    ${S.me.is_admin && p.owner_id !== S.me.id ? `<span class="owner-chip">@${esc(p.owner)}</span>` : ''}
+    <button class="fav ${p.favorite ? 'on' : ''}" data-fav="${i}" title="Favorite">♥</button>
+    <div class="ov"><b>${esc(p.title || p.original_name)}</b><small>${fmtDate(p.taken_at || p.uploaded_at)}</small></div></div>`;
+}
+function renderPhotos(reset) {
+  const c = $('#content');
+  if (reset) {
+    let title = 'All photos', sub = S.me.is_admin ? 'Every photo from every user' : 'Your photo library', extra = '';
+    if (S.view === 'favorites') { title = 'Favorites'; sub = 'Photos you love'; }
+    if (S.view === 'album') {
+      title = esc(S.album.name); sub = esc(S.album.description) || `${S.album.count} photos · by @${esc(S.album.owner)}`;
+      extra = `<button class="btn sm" id="editAlbum">Edit</button><button class="btn sm danger" id="delAlbum">Delete album</button>`;
+    }
+    extra = `<div class="actions"><button class="btn sm" id="selBtn">☑ Select</button><button class="btn sm" id="expBtn" title="Export all photos in this view">⤓ Export ZIP</button>${extra}</div>`;
+    if (S.q) sub = `Results for “${esc(S.q)}”`;
+    c.innerHTML = `<div class="head"><div><h1>${title}</h1><p class="muted">${sub} · ${S.total} photo${S.total === 1 ? '' : 's'}</p></div>${extra}</div>
+      <div class="grid ${S.selecting ? 'selecting' : ''}" id="grid"></div><div class="pager" id="pager"></div><div class="sentinel" id="sentinel"></div>`;
+    $('#selBtn').onclick = () => S.selecting ? exitSelect() : enterSelect();
+    $('#expBtn').onclick = () => exportZip(listParams());
+    if (S.view === 'album') {
+      $('#editAlbum').onclick = () => albumModal(S.album);
+      $('#delAlbum').onclick = safe(async () => {
+        if (!confirm('Delete this album? Photos will be kept.')) return;
+        await api('/albums/' + S.album.id, {method:'DELETE'}); toast('Album deleted'); go('albums');
+      });
+    }
+    $('#grid').onclick = e => {
+      const f = e.target.closest('[data-fav]');
+      if (f) { e.stopPropagation(); return toggleFav(+f.dataset.fav, f); }
+      const cd = e.target.closest('.card'); if (!cd) return;
+      if (S.selecting) toggleSel(cd); else openLightbox(+cd.dataset.i);
+    };
+    observer?.disconnect();
+    observer = new IntersectionObserver(es => { if (es[0].isIntersecting && S.hasMore && !paged()) loadPhotos(false); }, {rootMargin:'600px'});
+    observer.observe($('#sentinel'));
+  }
+  const grid = $('#grid');
+  if (!S.photos.length) {
+    grid.outerHTML = `<div class="empty" id="grid"><div class="big">${ico('image', 56)}</div><h3>${S.q ? 'Nothing found' : 'No photos yet'}</h3>
+      <p>${S.q ? 'Try a different search term.' : 'Click “Upload” or drop images anywhere to get started.'}</p></div>`;
+    return;
+  }
+  const start = grid.children.length;
+  grid.insertAdjacentHTML('beforeend', S.photos.slice(start).map((p, k) => card(p, start + k)).join(''));
+  renderPager();
+}
+function renderPager() {
+  const el = $('#pager'); if (!el) return;
+  if (!paged() || S.pages <= 1) { el.innerHTML = ''; return; }
+  const cur = S.curPage, last = S.pages - 1, set = new Set([0, last, cur - 2, cur - 1, cur, cur + 1, cur + 2]);
+  let html = `<button class="btn sm" data-pg="${cur - 1}" ${cur === 0 ? 'disabled' : ''}>‹ Prev</button>`, prev = -1;
+  for (const i of [...set].filter(i => i >= 0 && i <= last).sort((a, b) => a - b)) {
+    if (i - prev > 1) html += '<span class="muted">…</span>';
+    html += `<button class="btn sm ${i === cur ? 'cur' : ''}" data-pg="${i}">${i + 1}</button>`; prev = i;
+  }
+  html += `<button class="btn sm" data-pg="${cur + 1}" ${cur === last ? 'disabled' : ''}>Next ›</button>`;
+  el.innerHTML = html;
+  el.querySelectorAll('[data-pg]').forEach(b => b.onclick = () => loadPhotos(false, +b.dataset.pg));
+}
+
+/* ---------- selection & export ---------- */
+function enterSelect() { S.selecting = true; S.sel.clear(); $('#grid')?.classList.add('selecting'); updateSel(); }
+function exitSelect() {
+  S.selecting = false; S.sel.clear(); $('#selbar').classList.add('hidden');
+  document.querySelectorAll('.card.sel').forEach(c => c.classList.remove('sel')); $('#grid')?.classList.remove('selecting');
+}
+function toggleSel(cd) {
+  const id = S.photos[+cd.dataset.i].id;
+  S.sel.has(id) ? S.sel.delete(id) : S.sel.add(id); cd.classList.toggle('sel', S.sel.has(id)); updateSel();
+}
+function updateSel() { $('#selbar').classList.remove('hidden'); $('#selCount').textContent = `${S.sel.size} selected`; }
+$('#selCancel').onclick = exitSelect;
+$('#selAll').onclick = () => { document.querySelectorAll('.card').forEach(c => { S.sel.add(S.photos[+c.dataset.i].id); c.classList.add('sel'); }); updateSel(); };
+$('#selExport').onclick = () => {
+  if (!S.sel.size) return toast('Select some photos first', true);
+  const p = new URLSearchParams({ids:[...S.sel].join(',')}); exportZip(p);
+};
+function exportZip(params) {
+  if (!S.total && !params.has('ids')) return toast('Nothing to export', true);
+  toast('Preparing ZIP… the download will start shortly');
+  location.href = '/api/export?' + params;
+}
+const toggleFav = safe(async (i, btn) => {
+  const p = S.photos[i];
+  const u = await api('/photos/' + p.id, {method:'PATCH', body:{favorite:!p.favorite}});
+  S.photos[i] = u; btn?.classList.toggle('on', u.favorite);
+  if (S.idx === i) renderInfo();
+});
+
+/* ---------- lightbox ---------- */
+function openLightbox(i) {
+  S.idx = i; $('#lightbox').classList.remove('hidden'); resetZoom();
+  const p = S.photos[i];
+  $('#lbImg').src = `/api/photos/${p.id}/thumb`;
+  const full = new Image(); full.onload = () => { if (S.photos[S.idx]?.id === p.id) $('#lbImg').src = full.src; };
+  full.src = `/api/photos/${p.id}/file`;
+  renderInfo();
+  if (i >= S.photos.length - 3 && S.hasMore) loadPhotos(false);
+}
+/* zoom (mouse wheel) & pan (drag) */
+const Z = { s:1, x:0, y:0, drag:null };
+function applyZoom() {
+  const img = $('#lbImg');
+  img.style.transform = `translate(${Z.x}px, ${Z.y}px) scale(${Z.s})`;
+  img.classList.toggle('zoomed', Z.s > 1);
+  let ind = $('#zoomInd');
+  if (!ind) { ind = document.createElement('div'); ind.id = 'zoomInd'; ind.className = 'zoom-ind'; $('.lb-stage').append(ind); }
+  ind.textContent = Math.round(Z.s * 100) + '%'; ind.classList.toggle('hidden', Z.s === 1);
+}
+function resetZoom() { Z.s = 1; Z.x = 0; Z.y = 0; applyZoom(); }
+function clampPan() {
+  // keep at least part of the image inside the stage
+  const img = $('#lbImg'), w = img.offsetWidth, h = img.offsetHeight;
+  Z.x = Math.min(w * 0.9, Math.max(-w * Z.s + w * 0.1, Z.x));
+  Z.y = Math.min(h * 0.9, Math.max(-h * Z.s + h * 0.1, Z.y));
+}
+$('.lb-stage').addEventListener('wheel', e => {
+  e.preventDefault();
+  const img = $('#lbImg'), r = img.getBoundingClientRect();
+  const ns = Math.min(10, Math.max(1, Z.s * (e.deltaY < 0 ? 1.15 : 1 / 1.15)));
+  if (ns === 1) return resetZoom();
+  // zoom towards the cursor: keep the point under the mouse fixed
+  const px = (e.clientX - r.left) / Z.s, py = (e.clientY - r.top) / Z.s;
+  Z.x += px * (Z.s - ns); Z.y += py * (Z.s - ns); Z.s = ns;
+  clampPan(); applyZoom();
+}, {passive:false});
+$('#lbImg').addEventListener('mousedown', e => {
+  if (e.button !== 0 || Z.s <= 1) return;
+  e.preventDefault(); Z.drag = {mx:e.clientX, my:e.clientY, x:Z.x, y:Z.y}; $('#lbImg').classList.add('dragging');
+});
+window.addEventListener('mousemove', e => {
+  if (!Z.drag) return;
+  Z.x = Z.drag.x + e.clientX - Z.drag.mx; Z.y = Z.drag.y + e.clientY - Z.drag.my; clampPan(); applyZoom();
+});
+window.addEventListener('mouseup', () => { if (Z.drag) { Z.drag = null; $('#lbImg').classList.remove('dragging'); } });
+$('#lbImg').addEventListener('dblclick', resetZoom);
+$('#lbImg').addEventListener('click', e => e.stopPropagation());
+
+function closeLightbox() { $('#lightbox').classList.add('hidden'); S.idx = -1; }
+function step(d) { const n = S.idx + d; if (n >= 0 && n < S.photos.length) openLightbox(n); }
+function toggleInfo(force) {
+  const hide = force ?? !$('#lightbox').classList.contains('noinfo');
+  $('#lightbox').classList.toggle('noinfo', hide); localStorage.lbHideInfo = hide ? '1' : '';
+  $('#lbToggle').textContent = hide ? '◧' : '◨';
+}
+$('#lbToggle').onclick = e => { e.stopPropagation(); toggleInfo(); };
+toggleInfo(!!localStorage.lbHideInfo);
+$('#lbPrev').onclick = () => step(-1); $('#lbNext').onclick = () => step(1); $('#lbClose').onclick = closeLightbox;
+$('.lb-stage').onclick = e => { if (e.target.classList.contains('lb-stage')) closeLightbox(); };
+
+async function ensureAlbums() { S.albums = await api('/albums'); return S.albums; }
+
+async function renderInfo() {
+  const p = S.photos[S.idx]; if (!p) return;
+  const albums = (await ensureAlbums().catch(() => [])).filter(a => a.owner_id === p.owner_id);
+  const camera = [p.camera_make, p.camera_model].filter(Boolean).join(' ');
+  $('#lbInfo').innerHTML = `
+    <div class="actions" style="justify-content:space-between">
+      <button class="btn sm ${p.favorite ? 'primary' : ''}" id="iFav">♥ ${p.favorite ? 'Favorited' : 'Favorite'}</button>
+      <span class="muted">${S.idx + 1} / ${S.photos.length}${S.hasMore ? '+' : ''}</span></div>
+    <h2>${esc(p.title || p.original_name)}</h2>
+    ${p.tags.length ? `<div class="tags">${p.tags.map(t => `<span class="tag" data-tag="${esc(t)}">#${esc(t)}</span>`).join('')}</div>` : ''}
+    <dl class="meta">
+      <dt>Taken</dt><dd>${fmtDate(p.taken_at)}</dd>
+      <dt>Uploaded</dt><dd>${fmtDate(p.uploaded_at)}</dd>
+      <dt>Camera</dt><dd>${esc(camera) || '—'}</dd>
+      <dt>Dimensions</dt><dd>${p.width ?? '?'} × ${p.height ?? '?'}</dd>
+      <dt>Size</dt><dd>${fmtSize(p.size_bytes)} · ${esc(p.mime)}</dd>
+      <dt>File</dt><dd>${esc(p.original_name)}</dd>
+      <dt>Owner</dt><dd>@${esc(p.owner)}</dd>
+      <dt>SHA-256</dt><dd class="muted" style="font-size:11px">${p.sha256}</dd>
+    </dl>
+    <form id="iForm" style="display:grid;gap:12px">
+      <label>Title<input name="title" value="${esc(p.title)}"></label>
+      <label>Description<textarea name="description" rows="3">${esc(p.description)}</textarea></label>
+      <label>Tags (comma separated)<input name="tags" value="${esc(p.tags.join(', '))}"></label>
+      <label>Album<select name="album_id"><option value="0">— None —</option>
+        ${albums.map(a => `<option value="${a.id}" ${a.id === p.album_id ? 'selected' : ''}>${esc(a.name)}</option>`).join('')}</select></label>
+      <button class="btn primary">Save changes</button>
+    </form>
+    <div class="actions">
+      <a class="btn sm" href="/api/photos/${p.id}/file?download=1" download>⤓ Download</a>
+      <button class="btn sm" id="iExif">ⓘ Show EXIF</button>
+      <button class="btn sm danger" id="iDel">Delete</button>
+    </div>
+    <div id="exifBox"></div>`;
+  $('#iExif').onclick = safe(async () => {
+    const box = $('#exifBox');
+    if (box.innerHTML) { box.innerHTML = ''; $('#iExif').textContent = 'ⓘ Show EXIF'; return; }
+    const ex = await api(`/photos/${p.id}/exif`), keys = Object.keys(ex).sort();
+    box.innerHTML = keys.length ? `<dl class="exif">${keys.map(k => `<dt>${esc(k)}</dt><dd>${esc(ex[k])}</dd>`).join('')}</dl>`
+      : '<p class="muted">No EXIF data in this photo.</p>';
+    $('#iExif').textContent = 'ⓘ Hide EXIF';
+  });
+  $('#iFav').onclick = () => toggleFav(S.idx, $(`[data-fav="${S.idx}"]`));
+  $('#lbInfo').querySelectorAll('[data-tag]').forEach(t => t.onclick = () => { closeLightbox(); $('#search').value = t.dataset.tag; doSearch(); });
+  $('#iForm').onsubmit = safe(async e => {
+    e.preventDefault(); const f = new FormData(e.target);
+    const u = await api('/photos/' + p.id, {method:'PATCH', body:{
+      title:f.get('title'), description:f.get('description'),
+      tags:f.get('tags').split(',').map(s => s.trim()).filter(Boolean), album_id:+f.get('album_id')}});
+    S.photos[S.idx] = u; toast('Saved'); renderInfo();
+    const el = $(`.card[data-i="${S.idx}"] .ov b`); if (el) el.textContent = u.title || u.original_name;
+  });
+  $('#iDel').onclick = safe(async () => {
+    if (!confirm('Delete this photo permanently?')) return;
+    await api('/photos/' + p.id, {method:'DELETE'});
+    toast('Photo deleted'); closeLightbox(); loadPhotos(true); refreshStats();
+  });
+}
+
+/* ---------- albums ---------- */
+async function renderAlbums() {
+  const albums = await ensureAlbums();
+  $('#content').innerHTML = `<div class="head"><div><h1>Albums</h1><p class="muted">${albums.length} albums</p></div>
+    <button class="btn primary" id="newAlbum">＋ New album</button></div>
+    ${albums.length ? `<div class="albums">${albums.map((a, i) => `<div class="album" data-i="${i}">
+      <div class="cover">${a.cover ? `<img loading="lazy" src="/api/photos/${a.cover}/thumb">` : '▦'}</div>
+      <b>${esc(a.name)}</b><small class="muted">${a.count} photos</small>${a.count ? ` <a class="btn sm" href="/api/export?album=${a.id}" data-exp title="Export album as ZIP" style="margin-top:6px">⤓ ZIP</a>` : ''}<small class="muted">${S.me.is_admin && a.owner_id !== S.me.id ? ' · @' + esc(a.owner) : ''}</small></div>`).join('')}</div>`
+      : `<div class="empty"><div class="big">${ico('folder', 56)}</div><h3>No albums yet</h3><p>Create an album to organize your photos.</p></div>`}`;
+  $('#newAlbum').onclick = () => albumModal();
+  document.querySelectorAll('.album').forEach(el => el.onclick = e => { if (!e.target.closest('[data-exp]')) go('album', albums[+el.dataset.i]); });
+}
+function albumModal(a) {
+  openModal(`<h2>${a ? 'Edit album' : 'New album'}</h2>
+    <form id="aForm" style="display:grid;gap:12px">
+      <label>Name<input name="name" required value="${esc(a?.name)}"></label>
+      <label>Description<textarea name="description" rows="3">${esc(a?.description)}</textarea></label>
+      <div class="actions" style="justify-content:flex-end"><button type="button" class="btn" data-close>Cancel</button><button class="btn primary">Save</button></div>
+    </form>`);
+  $('#aForm').onsubmit = safe(async e => {
+    e.preventDefault(); const f = new FormData(e.target);
+    const body = {name:f.get('name'), description:f.get('description')};
+    if (a) { await api('/albums/' + a.id, {method:'PATCH', body}); Object.assign(a, body); closeModal(); go('album', a); }
+    else { await api('/albums', {body}); closeModal(); go('albums'); }
+  });
+}
+
+/* ---------- users (admin) ---------- */
+async function renderUsers() {
+  const users = await api('/users');
+  $('#content').innerHTML = `<div class="head"><div><h1>Users</h1><p class="muted">Manage who can access the album</p></div></div>
+    <div class="panel"><h3>Add user</h3>
+      <form id="uForm" class="form-row">
+        <label>Username<input name="username" required></label>
+        <label>Password<input name="password" type="password" required minlength="4"></label>
+        <label class="check"><input type="checkbox" name="is_admin"> Admin</label>
+        <button class="btn primary">Create</button>
+      </form></div>
+    <div class="panel"><table><thead><tr><th>User</th><th>Role</th><th>Photos</th><th>Storage</th><th>Created</th><th></th></tr></thead><tbody>
+      ${users.map(u => `<tr><td><b>${esc(u.username)}</b></td><td>${u.is_admin ? '<span class="badge">Admin</span>' : 'Member'}</td>
+        <td>${u.photos}</td><td>${fmtSize(u.bytes)}</td><td class="muted">${new Date(u.created_at).toLocaleDateString()}</td>
+        <td><div class="actions" style="justify-content:flex-end"><button class="btn sm" data-pw="${u.id}">Reset password</button>
+        ${u.id !== S.me.id ? `<button class="btn sm danger" data-del="${u.id}" data-name="${esc(u.username)}">Delete</button>` : ''}</div></td></tr>`).join('')}
+    </tbody></table></div>`;
+  $('#uForm').onsubmit = safe(async e => {
+    e.preventDefault(); const f = new FormData(e.target);
+    await api('/users', {body:{username:f.get('username'), password:f.get('password'), is_admin:f.get('is_admin') === 'on'}});
+    toast('User created'); renderUsers();
+  });
+  document.querySelectorAll('[data-pw]').forEach(b => b.onclick = safe(async () => {
+    const pw = prompt('New password (min. 4 characters):'); if (!pw) return;
+    await api(`/users/${b.dataset.pw}/password`, {body:{new:pw}}); toast('Password changed');
+  }));
+  document.querySelectorAll('[data-del]').forEach(b => b.onclick = safe(async () => {
+    if (!confirm(`Delete user "${b.dataset.name}" and ALL their photos?`)) return;
+    await api('/users/' + b.dataset.del, {method:'DELETE'}); toast('User deleted'); renderUsers(); refreshStats();
+  }));
+}
+
+/* ---------- settings ---------- */
+const SORT_LABELS = {added:'Newest added', oldest:'Oldest added', taken:'Date taken (newest)', taken_asc:'Date taken (oldest)', name:'Title', size:'Largest first', random:'Random'};
+function renderSettings() {
+  const st = S.settings;
+  $('#content').innerHTML = `<div class="head"><div><h1>Settings</h1><p class="muted">Signed in as @${esc(S.me.username)}</p></div></div>
+    <div class="panel"><h3>Library preferences</h3>
+      <form id="prefForm" style="display:grid;gap:14px;max-width:420px">
+        <label>Default sort order<select name="sort">${Object.entries(SORT_LABELS).map(([k, v]) => `<option value="${k}" ${k === st.sort ? 'selected' : ''}>${v}</option>`).join('')}</select></label>
+        <label>Photos per page<input name="page_size" type="number" min="1" max="500" value="${st.page_size}"></label>
+        <label>Paging<select name="paging">
+          <option value="infinite" ${st.paging === 'infinite' ? 'selected' : ''}>Infinite scroll</option>
+          <option value="pages" ${st.paging === 'pages' ? 'selected' : ''}>Numbered pages</option></select></label>
+        <button class="btn primary">Save preferences</button>
+      </form></div>
+    <div class="panel"><h3>Security</h3><button class="btn" id="pwBtn">${ico('lock', 16)} Change password</button></div>
+    <div class="panel"><h3>Appearance</h3>
+      <label style="margin-bottom:10px">Accent color</label>
+      <div class="swatches" id="swatches">${Object.entries(ACCENTS).map(([k, [c1, c2, n]]) =>
+        `<button class="swatch ${k === st.accent ? 'on' : ''}" data-acc="${k}" title="${n}" style="--c1:${c1};--c2:${c2}"></button>`).join('')}</div>
+      <div style="margin-top:18px"><button class="btn" id="themeBtn2">Toggle light / dark</button></div></div>`;
+  $('#themeBtn2').onclick = toggleTheme;
+  $('#swatches').querySelectorAll('[data-acc]').forEach(b => b.onclick = safe(async () => {
+    applyAccent(b.dataset.acc);
+    $('#swatches .on')?.classList.remove('on'); b.classList.add('on');
+    S.settings = await api('/me/settings', {method:'PUT', body:{...S.settings, accent:b.dataset.acc}});
+    toast(`Accent color: ${ACCENTS[b.dataset.acc][2]}`);
+  }));
+  $('#pwBtn').onclick = passwordModal;
+  $('#prefForm').onsubmit = safe(async e => {
+    e.preventDefault(); const f = new FormData(e.target);
+    S.settings = await api('/me/settings', {method:'PUT', body:{...S.settings, sort:f.get('sort'), page_size:+f.get('page_size'), paging:f.get('paging')}});
+    S.sort = S.settings.sort; $('#sort').value = S.sort; updateShuffle(); toast('Preferences saved');
+  });
+}
+function passwordModal() {
+  openModal(`<h2>Change password</h2>
+    <form id="pwForm" style="display:grid;gap:12px">
+      <label>Current password<input name="current" type="password" required autocomplete="current-password" autofocus></label>
+      <label>New password<input name="new" type="password" required minlength="4" autocomplete="new-password"></label>
+      <label>Confirm new password<input name="confirm" type="password" required autocomplete="new-password"></label>
+      <p class="error" id="pwErr"></p>
+      <div class="actions" style="justify-content:flex-end"><button type="button" class="btn" data-close>Cancel</button><button class="btn primary">Update password</button></div>
+    </form>`);
+  $('#pwForm').onsubmit = async e => {
+    e.preventDefault(); const f = new FormData(e.target);
+    try {
+      if (f.get('new') !== f.get('confirm')) throw new Error('Passwords do not match');
+      await api('/me/password', {body:{current:f.get('current'), new:f.get('new')}});
+      closeModal(); toast('Password updated');
+    } catch (err) { $('#pwErr').textContent = err.message; }
+  };
+}
+
+/* ---------- statistics (admin) ---------- */
+function bars(rows, label, value, fmt = v => v) {
+  const max = Math.max(1, ...rows.map(value));
+  return rows.length ? `<div class="bars">${rows.map(r => `<div class="barrow"><span title="${esc(label(r))}">${esc(label(r))}</span>
+    <div class="track"><i style="width:${value(r) / max * 100}%"></i></div><b>${fmt(value(r))}</b></div>`).join('')}</div>` : '<p class="muted">No data yet.</p>';
+}
+async function renderStatistics() {
+  if (!S.me.is_admin) return go('photos');
+  const d = await api('/admin/stats'), t = d.totals, pct = n => t.photos ? Math.round(n / t.photos * 100) + '%' : '—';
+  const tile = (k, v, sub = '') => `<div class="tile"><small>${k}</small><b>${v}</b>${sub ? `<span class="muted">${sub}</span>` : ''}</div>`;
+  const disk = d.disk ? `<div class="panel wide"><h3>Disk (${esc('/mnt/data/media/photos')})</h3>
+      <div class="track big"><i style="width:${(1 - d.disk.free / d.disk.total) * 100}%"></i></div>
+      <p class="muted">${fmtSize(d.disk.total - d.disk.free)} used of ${fmtSize(d.disk.total)} · ${fmtSize(d.disk.free)} free · photos use ${fmtSize(t.bytes)}</p></div>` : '';
+  $('#content').innerHTML = `<div class="head"><div><h1>Statistics</h1><p class="muted">Library overview · visible to administrators only</p></div></div>
+    <div class="tiles">
+      ${tile('Photos', t.photos.toLocaleString())}${tile('Storage', fmtSize(t.bytes), 'avg ' + fmtSize(t.avg_bytes))}
+      ${tile('Users', t.users)}${tile('Albums', t.albums)}
+      ${tile('Favorites', t.favorites, pct(t.favorites))}${tile('With EXIF', t.with_exif, pct(t.with_exif))}
+      ${tile('With GPS', t.with_gps, pct(t.with_gps))}${tile('Tagged', t.tagged, pct(t.tagged))}
+    </div>
+    <div class="stat-grid">
+      ${disk}
+      <div class="panel wide"><h3>Uploads — last 12 months</h3>
+        <div class="cols">${d.monthly.map(m => `<div class="col" title="${m.month}: ${m.photos} photos, ${fmtSize(m.bytes)}">
+          <i style="height:${m.photos / Math.max(1, ...d.monthly.map(x => x.photos)) * 100}%"></i><b>${m.photos || ''}</b><small>${m.month.slice(2)}</small></div>`).join('')}</div></div>
+      <div class="panel wide"><h3>Users</h3><table><thead><tr><th>User</th><th>Photos</th><th>Storage</th><th>Albums</th><th>Last upload</th></tr></thead><tbody>
+        ${d.per_user.map(u => `<tr><td><b>${esc(u.username)}</b> ${u.is_admin ? '<span class="badge">Admin</span>' : ''}</td><td>${u.photos}</td>
+          <td>${fmtSize(u.bytes)}</td><td>${u.albums}</td><td class="muted">${u.last_upload ? fmtDate(u.last_upload) : '—'}</td></tr>`).join('')}</tbody></table></div>
+      <div class="panel"><h3>Cameras</h3>${bars(d.cameras, r => r.name, r => r.photos)}</div>
+      <div class="panel"><h3>Formats</h3>${bars(d.formats, r => r.mime.replace('image/', '').toUpperCase(), r => r.photos)}</div>
+      <div class="panel"><h3>Photos by year taken</h3>${bars(d.years, r => r.year ?? 'Unknown', r => r.photos)}</div>
+      <div class="panel"><h3>Top tags</h3>${bars(d.tags, r => '#' + r.tag, r => r.photos)}</div>
+      <div class="panel wide"><h3>Largest photos</h3>${bars(d.largest, r => `${r.title} · @${r.owner}`, r => r.bytes, fmtSize)}</div>
+    </div>`;
+}
+
+/* ---------- upload ---------- */
+function openModal(html) { $('#modalCard').innerHTML = html; $('#modal').classList.remove('hidden');
+  $('#modalCard').querySelectorAll('[data-close]').forEach(b => b.onclick = closeModal); }
+function closeModal() { $('#modal').classList.add('hidden'); }
+$('#modal').onclick = e => { if (e.target.id === 'modal' && !S.uploading) closeModal(); };
+
+async function uploadModal(initial) {
+  const albums = (await ensureAlbums()).filter(a => a.owner_id === S.me.id);
+  const def = S.view === 'album' && S.album.owner_id === S.me.id ? S.album.id : 0;
+  openModal(`<h2>Upload photos</h2>
+    <div class="drop" id="drop"><div class="big">${ico('upload', 44)}</div><b>Drop images here</b><p class="muted">or click to browse · JPG, HEIC, PNG, WEBP, GIF, TIFF, BMP</p>
+      <input type="file" id="fileIn" multiple accept="image/*,.heic,.heif" hidden></div>
+    <label>Add to album<select id="upAlbum"><option value="0">— None —</option>
+      ${albums.map(a => `<option value="${a.id}" ${a.id === def ? 'selected' : ''}>${esc(a.name)}</option>`).join('')}</select></label>
+    <div class="uplist" id="uplist"></div>
+    <div class="actions" style="justify-content:flex-end"><button class="btn" data-close>Close</button></div>`);
+  const drop = $('#drop'), inp = $('#fileIn');
+  drop.onclick = () => inp.click();
+  inp.onchange = () => uploadFiles([...inp.files]);
+  drop.ondragover = e => { e.preventDefault(); drop.classList.add('over'); };
+  drop.ondragleave = () => drop.classList.remove('over');
+  drop.ondrop = e => { e.preventDefault(); drop.classList.remove('over'); uploadFiles([...e.dataTransfer.files]); };
+  if (initial?.length) uploadFiles(initial);
+}
+function uploadOne(file, album, row) {
+  return new Promise(res => {
+    const fd = new FormData(); fd.append('album_id', album); fd.append('files', file);
+    const x = new XMLHttpRequest(); x.open('POST', '/api/photos');
+    x.upload.onprogress = e => { if (e.lengthComputable) row.querySelector('i').style.width = (e.loaded / e.total * 100) + '%'; };
+    x.onload = () => { let d; try { d = JSON.parse(x.responseText); } catch { d = {error:x.statusText}; } res({ok:x.status < 300, d}); };
+    x.onerror = () => res({ok:false, d:{error:'Network error'}});
+    x.send(fd);
+  });
+}
+async function uploadFiles(files) {
+  files = files.filter(f => f.type.startsWith('image/') || /\.(jpe?g|png|gif|webp|tiff?|bmp|hei[cf])$/i.test(f.name));
+  if (!files.length) return;
+  const list = $('#uplist'), album = $('#upAlbum').value;
+  S.uploading = true; let ok = 0, dup = 0, bad = 0;
+  for (const f of files) {
+    const row = document.createElement('div'); row.className = 'uprow';
+    row.innerHTML = `<span>${esc(f.name)} <span class="muted">${fmtSize(f.size)}</span></span><span class="st muted">…</span><div class="bar"><i></i></div>`;
+    list.prepend(row);
+    const {ok:k, d} = await uploadOne(f, album, row), st = row.querySelector('.st');
+    if (!k) { st.className = 'st bad'; st.textContent = d.error; bad++; }
+    else if (d.uploaded.length) { st.className = 'st ok'; st.textContent = '✓ Uploaded'; ok++; }
+    else if (d.duplicates.length) { st.className = 'st warn'; st.textContent = '⧉ Duplicate' + (d.duplicates[0].owner ? ` (@${d.duplicates[0].owner})` : ''); dup++; }
+    else { st.className = 'st bad'; st.textContent = d.errors[0]?.error || 'Error'; bad++; }
+  }
+  S.uploading = false;
+  const problems = [...list.querySelectorAll('.uprow')].filter(r => !r.querySelector('.st.ok'))
+    .map(r => `${r.firstElementChild.firstChild.textContent.trim()}: ${r.querySelector('.st').textContent}`);
+  closeModal();
+  toast(`${ok} uploaded${dup ? `, ${dup} duplicates skipped` : ''}${bad ? `, ${bad} failed` : ''}`, bad > 0);
+  problems.slice(0, 5).forEach(m => toast(m, true));
+  if (ok && ['photos','album','favorites'].includes(S.view)) loadPhotos(true);
+  refreshStats();
+}
+$('#uploadBtn').onclick = () => uploadModal();
+document.addEventListener('dragover', e => e.preventDefault());
+document.addEventListener('drop', e => {
+  e.preventDefault();
+  if (S.me && $('#modal').classList.contains('hidden') && e.dataTransfer.files.length) uploadModal([...e.dataTransfer.files]);
+});
+
+/* ---------- search, theme, keys ---------- */
+let st;
+function doSearch() { S.q = $('#search').value.trim(); if (!['photos','favorites','album'].includes(S.view)) go('photos'); else loadPhotos(true); }
+$('#search').oninput = () => { clearTimeout(st); st = setTimeout(doSearch, 300); };
+$('#shuffleBtn').innerHTML = ico('shuffle');
+if (matchMedia('(max-width:900px)').matches) $('#search').placeholder = 'Search…';
+function updateShuffle() { $('#shuffleBtn').classList.toggle('hidden', S.sort !== 'random'); }
+$('#shuffleBtn').onclick = () => { S.seed = Math.random().toString(36).slice(2); loadPhotos(true); };
+$('#sort').onchange = e => { S.sort = e.target.value; updateShuffle(); if (['photos','favorites','album'].includes(S.view)) loadPhotos(true); };
+function toggleTheme() { const t = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark'; document.documentElement.dataset.theme = t; localStorage.theme = t; }
+$('#themeBtn').onclick = toggleTheme;
+$('#menuBtn').onclick = () => $('.sidebar').classList.toggle('open');
+if (localStorage.theme) document.documentElement.dataset.theme = localStorage.theme;
+document.addEventListener('keydown', e => {
+  const typing = /INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName);
+  if (!$('#lightbox').classList.contains('hidden')) {
+    if (e.key === 'Escape') closeLightbox();
+    if (typing) return;
+    if (e.key === 'ArrowLeft') step(-1); if (e.key === 'ArrowRight') step(1);
+    if (e.key === 'i') toggleInfo();
+    if (e.key === 'f') toggleFav(S.idx, $(`[data-fav="${S.idx}"]`));
+  } else if (e.key === 'Escape' && !S.uploading) closeModal();
+  else if (e.key === '/' && !typing) { e.preventDefault(); $('#search').focus(); }
+});
+
+boot();
